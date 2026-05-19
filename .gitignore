@@ -1,0 +1,6 @@
+.agents/
+.codex/
+.git-data/
+.output/
+thread_cpu_events.log
+error.txt
