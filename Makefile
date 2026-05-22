@@ -26,13 +26,25 @@ LDLIBS := -lbpf -lelf -lz
 endif
 
 APP := $(OUTPUT)/thread_cpu_monitor
+TEST_APP := $(OUTPUT)/test
+TEST_WAITS_APP := $(OUTPUT)/test_waits
+TEST_DEEP_STACK_APP := $(OUTPUT)/test_deep_stack
+TEST_KERNEL_CPU_APP := $(OUTPUT)/test_kernel_cpu
 BPF_OBJ := $(OUTPUT)/thread_cpu_monitor.bpf.o
 SKEL := $(OUTPUT)/thread_cpu_monitor.skel.h
 VMLINUX := $(OUTPUT)/vmlinux.h
 
-.PHONY: all vmlinux clean clean-generated
+.PHONY: all test check-log check-args vmlinux clean clean-generated
 
 all: $(APP)
+
+test: $(TEST_APP) $(TEST_WAITS_APP) $(TEST_DEEP_STACK_APP) $(TEST_KERNEL_CPU_APP) check-log check-args
+
+check-log:
+	tools/test_check_log.sh
+
+check-args: $(APP)
+	tools/test_args.sh
 
 vmlinux: $(VMLINUX)
 
@@ -58,8 +70,20 @@ $(OUTPUT)/thread_cpu_monitor.o: src/thread_cpu_monitor.c include/thread_cpu_moni
 $(APP): $(OUTPUT)/thread_cpu_monitor.o
 	$(CC) $(CFLAGS) $^ $(LDLIBS) -o $@
 
+$(TEST_APP): test.c | $(OUTPUT)
+	$(CC) -g -O0 -fno-omit-frame-pointer -fno-inline -Wall $< -o $@
+
+$(TEST_WAITS_APP): test_waits.c | $(OUTPUT)
+	$(CC) -g -O0 -fno-omit-frame-pointer -fno-inline -Wall $< -pthread -o $@
+
+$(TEST_DEEP_STACK_APP): test_deep_stack.c | $(OUTPUT)
+	$(CC) -g -O0 -fno-omit-frame-pointer -fno-inline -Wall $< -o $@
+
+$(TEST_KERNEL_CPU_APP): test_kernel_cpu.c | $(OUTPUT)
+	$(CC) -g -O0 -fno-omit-frame-pointer -fno-inline -Wall $< -o $@
+
 clean:
 	rm -rf $(OUTPUT)
 
 clean-generated: clean
-	rm -f thread_cpu_events.log
+	rm -f thread_cpu_monitor_*.log
