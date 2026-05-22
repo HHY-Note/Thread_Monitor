@@ -1,769 +1,754 @@
 # Thread CPU Monitor 设计文档
 
-## 1. 项目目标
+## 1. 设计目标
 
-Thread CPU Monitor 用于持续监测一个或多个指定 Linux 线程的 CPU 运行、等待和调用栈采样情况。当前实现聚焦四类输出：
+Thread CPU Monitor 的目标是持续监测指定 Linux 线程，并输出四类日志：
 
-1. `CPU`：线程每次 onCPU 时间片，包括上 CPU 时间、下 CPU 时间、所在 CPU、持续时间和累计 CPU 时间。
-2. `CALL`：线程 onCPU 期间按固定频率采样用户栈和内核栈，实时输出调用关系、采样次数和估算 CPU 持续时间。
-3. `WAIT`：线程 offCPU 等待区间，包括切出时间、切入时间、offCPU 总时长、blocked/runqueue 拆分、等待类型和阻塞点栈。
-4. `SUMMARY`：监控结束时输出每个线程的 CPU、WAIT 汇总和采集完整性计数。
+- `CPU`：线程什么时候运行在 CPU 上、运行在哪个 CPU、运行了多久。
+- `CALL`：线程 onCPU 时采样到的调用栈，以及每个调用帧被持续观测到的 CPU 时间。
+- `WAIT`：线程什么时候离开 CPU、什么时候再次运行、offCPU 时间如何拆成 blocked 和 runqueue、阻塞点栈是什么、等待类型是什么。
+- `SUMMARY`：监测结束时，每个线程的 CPU、WAIT 和采集完整性汇总。
 
-当前实现不做函数入口/返回级 hook。`CALL` 是基于固定频率 onCPU 栈采样得到的观测生命周期，因此 `cpu_dur` 是采样估算的 inclusive CPU 时间。`WAIT` 来自调度事件，因此 offCPU 时间和 blocked/runqueue 拆分来自真实调度时间点。
+当前实现的重点不是做一个通用 profiler，而是把“线程 CPU 时间、onCPU 栈、offCPU 等待”这一组能力用尽量直接的数据结构和流程实现出来，便于后续合并到更大的项目中。
 
-## 2. 文件职责
+## 2. 整体链路
 
-主要文件：
+整个程序分成两层：
 
-- [include/thread_cpu_monitor.h](include/thread_cpu_monitor.h)：BPF 程序和用户态程序共享的常量、事件结构、map value 结构。
-- [bpf/thread_cpu_monitor.bpf.c](bpf/thread_cpu_monitor.bpf.c)：内核态 eBPF 采集逻辑，负责调度事件、perf 栈采样、ringbuf 事件发送和 loss 计数。
-- [src/thread_cpu_monitor.c](src/thread_cpu_monitor.c)：用户态主程序，负责参数解析、目标配置、BPF 加载附加、ringbuf 消费、符号解析、日志输出和 summary 汇总。
-- [tools/check_log.awk](tools/check_log.awk)：日志一致性校验脚本。
-- [tools/run_smoke.sh](tools/run_smoke.sh)：真实采集 smoke 测试入口。
-- `test*.c`：用于触发锁等待、IO 等待、调度等待、深调用栈和内核 onCPU 栈的测试负载。
+- BPF 层：运行在内核侧，负责在调度事件和 perf event 发生时采集原始数据。
+- 用户态层：运行在 `src/thread_cpu_monitor.c`，负责解析符号、维护状态、生成日志和汇总。
 
-## 3. 总体架构
-
-程序分为 eBPF 采集层和用户态分析层。
-
-eBPF 采集层：
-
-- `tp_btf/sched_switch`：
-  - 对被切出的目标线程关闭当前 onCPU 时间片。
-  - 为被切出的目标线程开启 offCPU 状态，并在切出点采集用户栈和内核栈。
-  - 对被切入的目标线程关闭上一段 offCPU 状态。
-  - 对被切入的目标线程开启新的 onCPU 时间片。
-- `tp_btf/sched_wakeup`：
-  - 记录目标线程从 blocked 变为 runnable 的时间。
-  - 这个时间用于把 offCPU 拆成 blocked 和 runqueue 两段。
-- `perf_event`：
-  - 按 `DEFAULT_SAMPLE_HZ` 对目标线程 onCPU 状态采样。
-  - 每次采样发送当前用户栈、内核栈和线程累计 CPU 时间。
-
-用户态分析层：
-
-- 解析命令行中的目标 TID，读取 TGID，用于后续加载目标进程用户态符号。
-- 读取 `/proc/<tid>/stat` 得到线程启动时间 tick 窗口，用于降低 TID 复用误匹配风险。
-- 配置 BPF map 中的目标 TID 和目标槽位。
-- 加载 `/proc/kallsyms`，用于内核地址解析。
-- 读取目标进程 `/proc/<tgid>/maps` 和 ELF 符号表，用于用户态地址解析。
-- 消费 ringbuf 事件并拆分输出到四个日志文件。
-- 维护 onCPU 采样栈生命周期，生成 `CALL reason=sample/exit/flush`。
-- 根据 WAIT 阻塞点栈里的符号 token 分类 `LOCK/IO/SCHED/UNKNOWN`。
-- 退出时补齐未闭合 CPU/offCPU/CALL 尾段，并输出 `SUMMARY`。
-
-## 4. 共享常量设计
-
-共享常量定义在 [include/thread_cpu_monitor.h](include/thread_cpu_monitor.h)。
-
-容量和频率：
-
-- `MAX_TARGET_TIDS = 1024`：最多同时监控 1024 个目标 TID。
-- `MAX_STACK_DEPTH = 64`：每次用户栈或内核栈最多保存 64 个 IP。
-- `DEFAULT_SAMPLE_HZ = 500`：onCPU 栈采样默认频率。
-- `NSEC_PER_SEC = 1000000000ULL`：纳秒换算常量，当前日志直接输出 ns，不封装 ms 转换。
-- `MONITOR_RINGBUF_BYTES = 16 * 1024 * 1024`：BPF ringbuf 容量。
-- `MAX_EVENT_BYTES_PER_SEC = 32 * 1024 * 1024`：用户态启动前用于估算采样事件压力的上限。
-- `EXPECTED_SWITCH_PER_SEC = 1000`：估算每线程每秒调度切换事件量。
-
-栈 scratch 槽位：
-
-- `SCRATCH_USER = 0`：per-CPU scratch map 中暂存用户栈。
-- `SCRATCH_KERNEL = 1`：per-CPU scratch map 中暂存内核栈。
-- `SCRATCH_SLOTS = 2`：scratch map 总槽位数。
-
-事件类型：
-
-- `EVENT_ONCPU_SLICE`：onCPU 时间片事件。
-- `EVENT_ONCPU_SAMPLE`：onCPU 栈采样事件。
-- `EVENT_OFFCPU_COMPLETE`：offCPU 等待完成事件。
-
-完整性计数：
-
-- `LOSS_ONCPU_RINGBUF`：onCPU 时间片或采样事件 ringbuf reserve 失败。
-- `LOSS_OFFCPU_RINGBUF`：offCPU 完成事件 ringbuf reserve 失败。
-- `LOSS_ONCPU_USER_STACK`：onCPU 用户栈采集失败。
-- `LOSS_ONCPU_KERNEL_STACK`：onCPU 内核栈采集失败。
-- `LOSS_OFFCPU_USER_STACK`：offCPU 用户栈采集失败。
-- `LOSS_OFFCPU_KERNEL_STACK`：offCPU 内核栈采集失败。
-- `LOSS_SAMPLE_GAP`：用户态发现 onCPU 采样序号不连续。
-- `LOSS_ONCPU_TAIL_INCOMPLETE`：退出时仍有未闭合 onCPU/CALL 尾段。
-- `LOSS_OFFCPU_TAIL_INCOMPLETE`：退出时仍有未闭合 offCPU 区间。
-
-## 5. 共享数据结构
-
-### `struct loss_record`
-
-保存在 BPF `loss_counters` map 中。每个目标槽位一份，内部是：
-
-```c
-unsigned long long counters[LOSS_COUNTER_COUNT];
-```
-
-BPF 侧通过 `count_loss(slot, id)` 递增。用户态退出时在 `print_summary()` 中读取并与用户态本地 loss 合并，输出到 `SUMMARY`。
-
-### `struct target_value`
-
-保存在 BPF `target_tids` hash map 中，key 是 TID。
-
-字段：
-
-- `slot`：用户态为目标 TID 分配的固定数组槽位。
-- `start_time_min_ns`：从 `/proc/<tid>/stat` 的 start tick 推出的启动时间下界。
-- `start_time_max_ns`：从同一个 tick 推出的启动时间上界。
-- `exact_start_time_ns`：BPF 第一次匹配到目标 task 后写入的精确 `task->start_time`。
-
-设计目的：
-
-- map 用 TID 查找目标线程。
-- `slot` 让 BPF array map 可以用固定下标保存每线程状态。
-- `start_time_min_ns/max_ns/exact_start_time_ns` 用于避免 TID 复用导致新线程被误认为旧线程。
-
-### `struct monitor_event_header`
-
-所有 ringbuf 事件的公共头。
-
-字段：
-
-- `type`：事件类型。
-- `tid`：目标线程 TID。
-- `task_start_time_ns`：BPF 读取的 `task_struct->start_time`。
-- `timestamp_ns`：事件发生时的 `bpf_ktime_get_ns()`。
-
-用户态用 `type` 分发事件，用 `tid` 查找 `thread_state`，用 `task_start_time_ns` 检测目标身份变化。
-
-### `struct thread_cpu_record`
-
-保存在 BPF `thread_records` array map 中，每个目标槽位一份。
-
-字段：
-
-- `tid`：当前绑定在该槽位上的 TID。
-- `last_cpu`：最近一次记录的 CPU 编号。
-- `oncpu_active`：非零表示线程当前正在 CPU 上运行。
-- `task_start_time_ns`：该记录对应的精确任务身份。
-- `on_start_ns`：当前 onCPU 时间片开始时间。
-- `oncpu_ns`：已完成的 onCPU 时间累计值。
-- `sample_seq`：onCPU 采样序号，用户态用它发现采样断档。
-
-使用方式：
-
-- 切入 CPU 时设置 `on_start_ns` 和 `oncpu_active`。
-- 切出 CPU 时计算 `duration = now - on_start_ns`，累加到 `oncpu_ns`，发送 `oncpu_slice_event`。
-- perf 采样时用 `oncpu_ns + (now - on_start_ns)` 计算采样点的线程 CPU 时间。
-
-### `struct stack_snapshot`
-
-保存一次有界栈快照。
-
-字段：
-
-- `depth`：有效 IP 数量。
-- `ips[MAX_STACK_DEPTH]`：`bpf_get_stack()` 返回的原始指令地址。
-
-设计上不保存状态枚举。空栈、采集失败、确实没有内核栈都表现为 `depth=0`；只有 `bpf_get_stack()` 返回负错误时才通过 loss 计数体现失败。
-
-### `struct oncpu_slice_event`
-
-线程切出 CPU 时发送。
-
-字段：
-
-- `header`：公共事件头。
-- `cpu`：这段时间片运行的 CPU。
-- `reserved`：对齐字段。
-- `start_ns`：onCPU 开始时间。
-- `end_ns`：onCPU 结束时间。
-- `duration_ns`：`end_ns - start_ns`。
-- `thread_cpu_after_ns`：该时间片结束后线程累计 CPU 时间。
-
-用户态输出为 `thread_cpu_monitor_cpu.log` 中的 `type=CPU`。
-
-### `struct oncpu_sample_event`
-
-perf event 采样时发送。
-
-字段：
-
-- `header`：公共事件头。
-- `sample_seq`：每线程递增采样序号。
-- `sample_thread_cpu_ns`：采样点对应的线程累计 CPU 时间。
-- `user_stack`：采样点用户栈。
-- `kernel_stack`：采样点内核栈。
-
-用户态用它维护 `CALL` 生命周期。
-
-### `struct offcpu_state`
-
-保存在 BPF `offcpu_states` array map 中，每个目标槽位一份。`switch_out_ns == 0` 表示当前没有未闭合 offCPU 区间。
-
-字段：
-
-- `tid`：该状态绑定的 TID。
-- `stack_ready`：切出点栈是否已经成功从 scratch map 拷贝到状态中。
-- `task_start_time_ns`：任务身份。
-- `switch_out_ns`：线程离开 CPU 的时间。
-- `wakeup_ns`：线程被唤醒的时间。
-- `thread_cpu_at_switch_out_ns`：线程切出 CPU 时的累计 CPU 时间。
-- `wakeup_seen`：是否观测到 wakeup；如果切出时本来就是 runnable wait，也会置为 1。
-- `runnable_wait`：线程以 runnable 状态被切出 CPU，表示这段 offCPU 是等待 CPU，而不是阻塞等待。
-- `reserved[6]`：对齐字段。
-- `user_stack/kernel_stack`：切出 CPU 时捕获的阻塞点栈。
-
-### `struct offcpu_complete_event`
-
-线程再次切入 CPU 时发送。
-
-字段：
-
-- `header`：公共事件头。
-- `switch_out_ns`：离开 CPU 时间。
-- `switch_in_ns`：再次运行时间。
-- `offcpu_ns`：`switch_in_ns - switch_out_ns`。
-- `blocked_ns`：阻塞等待时间。
-- `runqueue_wait_ns`：已唤醒但等待 CPU 时间。
-- `thread_cpu_at_switch_out_ns`：切出 CPU 时的累计 CPU 时间。
-- `wakeup_seen`：是否有 wakeup 时间。
-- `runnable_wait`：是否 runnable wait。
-- `reserved[6]`：对齐字段，BPF 发送前显式清零。
-- `user_stack/kernel_stack`：阻塞点栈。
-
-用户态输出为 `thread_cpu_monitor_wait.log` 中的 `type=WAIT`。
-
-## 6. BPF Map 设计
-
-### `target_tids`
-
-类型：`BPF_MAP_TYPE_HASH`
-
-- key：目标 TID。
-- value：`struct target_value`。
-
-用于 `match_target_task()` 快速判断当前 task 是否为目标线程。用户态启动时通过 `configure_targets()` 写入。
-
-### `thread_records`
-
-类型：`BPF_MAP_TYPE_ARRAY`
-
-- key：目标槽位。
-- value：`struct thread_cpu_record`。
-
-保存 onCPU 状态和累计 CPU 时间。array map 避免在高频调度路径中动态创建 value。
-
-### `offcpu_states`
-
-类型：`BPF_MAP_TYPE_ARRAY`
-
-- key：目标槽位。
-- value：`struct offcpu_state`。
-
-保存从切出 CPU 到再次切入 CPU 之间的临时 offCPU 状态。
-
-### `stack_scratch`
-
-类型：`BPF_MAP_TYPE_PERCPU_ARRAY`
-
-- key：`SCRATCH_USER` 或 `SCRATCH_KERNEL`。
-- value：`struct stack_snapshot`。
-
-offCPU 切出点需要同时采集大用户栈和大内核栈，直接放 BPF 栈容易超过 verifier 限制。因此先采集到 per-CPU scratch map，再拷贝到 `offcpu_state`。
-
-### `events`
-
-类型：`BPF_MAP_TYPE_RINGBUF`
-
-用于从 BPF 向用户态发送三类事件：
-
-- `oncpu_slice_event`
-- `oncpu_sample_event`
-- `offcpu_complete_event`
-
-### `loss_counters`
-
-类型：`BPF_MAP_TYPE_ARRAY`
-
-- key：目标槽位。
-- value：`struct loss_record`。
-
-记录 BPF 侧 ringbuf reserve 失败、栈采集失败等完整性信息。
-
-## 7. BPF 内部辅助逻辑
-
-### `count_loss(slot, id)`
-
-检查槽位和 loss id 合法后，从 `loss_counters` map 取出计数器并原子递增。
-
-使用场景：
-
-- ringbuf reserve 失败。
-- `bpf_get_stack()` 返回负错误。
-- offCPU 切出栈没有准备好。
-
-### `clear_stack_snapshot(stack)`
-
-把 `depth` 置 0，并通过 `#pragma unroll` 清空所有 IP。这样即使采集失败，用户态也不会读到旧地址。
-
-### `copy_stack_snapshot(dst, src)`
-
-拷贝 `depth` 和固定长度 IP 数组。BPF 侧不用 `memcpy`，用展开循环更容易通过 verifier。
-
-### `capture_stack(ctx, stack, flags, slot, loss_id)`
-
-核心栈采集函数：
-
-1. 先清空目标 `stack_snapshot`。
-2. 调用 `bpf_get_stack()`。
-3. 返回值小于 0 时计入指定 loss。
-4. 返回值大于 0 时把字节数换算成 IP 深度。
-5. 超过 `MAX_STACK_DEPTH` 时截断。
-
-### `fill_header(header, type, info, timestamp_ns)`
-
-统一填充 ringbuf 事件公共头，保证用户态分发逻辑简单。
-
-### `match_target_task(task, info)`
-
-目标匹配逻辑：
-
-1. 读取 `task->pid` 作为 TID。
-2. 用 TID 查 `target_tids`。
-3. 读取 `task->start_time`。
-4. 如果 `exact_start_time_ns` 已经存在，要求精确匹配。
-5. 如果还没有精确值，要求 start time 落在用户态配置的 tick 窗口内，并写入精确 start time。
-6. 检查槽位小于 `MAX_TARGET_TIDS`。
-7. 填充临时 `target_info`。
-
-这样既保持 BPF 快速路径简单，又避免 TID 复用造成误采集。
-
-### `lookup_thread_record(info)`
-
-按目标槽位取出 `thread_cpu_record`。如果 map 里的 `tid` 或 `task_start_time_ns` 与当前任务不一致，说明槽位身份变化，需要重置该记录的 onCPU 状态、累计 CPU 时间和采样序号。
-
-## 8. BPF 调度采集流程
-
-### `handle_sched_switch`
-
-该 tracepoint 是 CPU 时间片和 offCPU 区间的核心入口。
-
-处理 `prev`：
-
-1. `match_target_task(prev, &prev_info)` 判断切出线程是否目标。
-2. 如果是目标，取出 `thread_cpu_record`。
-3. 调用 `close_oncpu_slice()` 关闭当前 CPU 时间片。
-4. 调用 `start_offcpu_interval()` 开启 offCPU 区间。
-5. `preempt || prev_state == 0` 表示 runnable wait，后续 WAIT 分类直接记为 `SCHED`。
-
-处理 `next`：
-
-1. `match_target_task(next, &next_info)` 判断切入线程是否目标。
-2. 如果是目标，先调用 `close_offcpu_interval()` 关闭上一段 offCPU 区间。
-3. 设置 `record->on_start_ns = now`。
-4. 设置 `record->oncpu_active = 1`。
-5. 保存当前 CPU 到 `record->last_cpu`。
-
-### `close_oncpu_slice`
-
-关闭目标线程当前 onCPU 时间片：
-
-1. 如果记录为空、线程不在 onCPU、开始时间为空或时间倒退，则直接返回。
-2. 计算 `duration = now - on_start_ns`。
-3. 累加 `record->oncpu_ns`。
-4. 清除 `oncpu_active`。
-5. ringbuf reserve `oncpu_slice_event`。
-6. 填入时间片信息和累计 CPU 时间。
-7. 提交事件。
-
-如果 ringbuf reserve 失败，计入 `LOSS_ONCPU_RINGBUF`。
-
-### `start_offcpu_interval`
-
-开启 offCPU 状态并捕获阻塞点栈：
-
-1. 按目标槽位取出 `offcpu_state`。
-2. 写入 TID、任务身份、切出时间、切出时 CPU 累计值。
-3. 根据 runnable wait 设置 `wakeup_seen` 和 `runnable_wait`。
-4. 清空状态里的用户栈和内核栈。
-5. 从 per-CPU `stack_scratch` 取出两个栈缓存。
-6. 调用 `capture_stack()` 分别采集用户栈和内核栈。
-7. 再次取出 `offcpu_state`，确认状态仍然对应本次切出。
-8. 把 scratch 栈拷贝进 `offcpu_state`，并设置 `stack_ready=1`。
-
-这里重新 lookup 一次 `offcpu_state` 是为了在栈采集期间保持 verifier 友好，也避免长逻辑中持有 map value 指针带来问题。
-
-### `close_offcpu_interval`
-
-线程再次切入 CPU 时关闭 offCPU 区间：
-
-1. 按槽位查 `offcpu_state`。
-2. 如果没有未闭合区间、TID 不匹配或任务身份不匹配，则返回。
-3. reserve `offcpu_complete_event`。
-4. 如果 reserve 失败，清空 `switch_out_ns`，计入 `LOSS_OFFCPU_RINGBUF`。
-5. 拷贝切出时间、切出 CPU 时间、wakeup 标志、runnable 标志和阻塞点栈。
-6. 立刻把 `state->switch_out_ns` 置 0，表示该 offCPU 状态已关闭。
-7. 计算 `offcpu_ns`。
-8. 如果是 runnable wait：`blocked=0`，`runq=offcpu`。
-9. 如果有 wakeup 且 wakeup 时间合理：`blocked=wakeup-out`，`runq=in-wakeup`。
-10. 如果没有 wakeup：`blocked=offcpu`，`runq=0`。
-11. 如果 `stack_ready` 为 0，计入 offCPU 用户栈和内核栈 loss。
-12. 提交事件。
-
-### `handle_sched_wakeup`
-
-当目标线程被唤醒时：
-
-1. 匹配目标 task。
-2. 按槽位读取 `offcpu_state`。
-3. 如果存在未闭合 offCPU 区间，且 TID 和任务身份匹配，并且还没有记录 wakeup，则写入当前时间到 `wakeup_ns`。
-4. 设置 `wakeup_seen=1`。
-
-这个事件只负责记录 blocked 结束点，不发送日志。
-
-## 9. BPF onCPU 采样流程
-
-### `sample_oncpu_stack`
-
-perf event 只在目标线程 onCPU 时触发。流程：
-
-1. 读取当前 task。
-2. 用 `match_target_task()` 判断是否目标。
-3. 取出 `thread_cpu_record`。
-4. 如果目标不在 onCPU 或没有开始时间，返回。
-5. 用 `now - on_start_ns` 加上 `record->oncpu_ns` 计算采样点线程 CPU 时间。
-6. 取出并递增 `record->sample_seq`。
-7. reserve `oncpu_sample_event`。
-8. 填入公共头、采样序号和采样点 CPU 时间。
-9. 捕获用户栈和内核栈。
-10. 提交事件。
-
-如果 ringbuf reserve 失败，计入 `LOSS_ONCPU_RINGBUF`。
-
-## 10. 用户态数据结构
-
-### `struct observed_frame`
-
-表示一个正在被用户态观测的 CALL 栈帧。
-
-字段：
-
-- `enter_cpu`：该帧首次出现在采样栈时的线程 CPU 时间。
-- `last_cpu`：最后一次观测到该帧时的线程 CPU 时间。
-- `samples`：该帧连续出现的样本数量。
-- `caller`：父级符号。
-- `callee`：当前帧符号。
-- `stack`：从栈底到当前 callee 的路径。
-- `user_stack`：最近一次样本的完整用户栈文本。
-- `kernel_stack`：最近一次样本的完整内核栈文本。
-
-### `struct observed_stack`
-
-表示一个线程当前活跃的 onCPU 采样栈。
-
-字段：
-
-- `last_sample_seq`：最后处理过的 BPF 采样序号。
-- `depth`：当前活跃观测帧数量。
-- `frames[MAX_STACK_DEPTH]`：每层活跃帧状态。
-
-如果后续样本与当前栈有公共前缀，则公共帧继续累计；消失的帧输出 `reason=exit`；监控停止或断档时输出 `reason=flush`。
-
-### `struct kernel_symbol`
-
-内核符号表项。
-
-字段：
-
-- `addr`：符号起始地址。
-- `name`：符号名。
-
-来源是 `/proc/kallsyms`。加载后按地址排序，用二分查找把内核 IP 转成函数名。
-
-### `struct user_symbol`
-
-用户态符号表项。
-
-字段：
-
-- `addr`：函数符号运行时地址。
-- `module_start`：该符号所属可执行映射起始地址。
-- `module_end`：该符号所属可执行映射结束地址。
-- `name`：函数名。
-
-用户态没有单独维护 module 表，而是把模块范围直接存进每个符号，减少中间数据结构。解析 IP 时先二分找到不大于 IP 的最近符号，再向前检查符号所属映射范围。
-
-### `struct thread_state`
-
-用户态每个目标线程一份。
-
-字段：
-
-- `tid`：目标线程 TID。
-- `tgid`：所属进程 ID，用于读取 `/proc/<tgid>/maps` 并加载用户态符号。
-- `slot`：对应 BPF array map 槽位。
-- `task_start_time_ns`：从 BPF 事件中学习到的精确任务身份。
-- `cpu_total`：最后已知 CPU 总时间。
-- `offcpu_total`：WAIT 明细 offCPU 总和。
-- `runq_total`：runqueue 等待总和。
-- `wait[WAIT_CLASS_COUNT]`：LOCK、IO、SCHED、UNKNOWN 的 blocked 时间总和。
-- `incomplete_offcpu`：缺失 wakeup 或退出时未闭合的 offCPU 时间。
-- `local_loss[LOSS_COUNTER_COUNT]`：用户态产生的 loss，如采样断档和退出尾段。
-- `observed`：当前活跃 CALL 栈状态。
-
-### `struct perf_attachment`
-
-用户态保存每个目标 TID 的 perf event 附加状态。
-
-字段：
-
-- `fd`：perf event fd。
-- `link`：BPF perf event link。
-
-`destroy_samplers()` 负责销毁 link 并关闭 fd。
-
-## 11. 用户态启动流程
-
-`main()` 的主要步骤：
-
-1. 检查至少传入一个 TID。
-2. 检查目标数量不超过 `MAX_TARGET_TIDS`。
-3. 调用 `check_event_budget()` 估算事件量是否超过 ringbuf 预算。
-4. 分配 `thread_states`。
-5. 逐个解析 TID：
-   - `strtol()` 解析正整数。
-   - `read_tgid()` 从 `/proc/<tid>/status` 读取 TGID。
-   - 检查重复 TID。
-   - 分配固定 `slot`。
-6. 注册 `SIGINT/SIGTERM`，把信号转换为 `stop=1`。
-7. 调用 `load_kernel_symbols()` 加载内核符号。
-8. 如果 libelf 初始化成功，调用 `load_user_symbols_for_targets()` 加载目标进程用户态符号。
-9. 尝试提高 `RLIMIT_MEMLOCK`。
-10. 打开四个日志文件。
-11. 打开并加载 BPF skeleton。
-12. 调用 `configure_targets()` 写入 `target_tids`。
-13. 创建 ringbuf。
-14. 附加 `sched_switch` 和 `sched_wakeup`。
-15. 调用 `attach_samplers()` 给每个目标 TID 附加 onCPU perf event。
-16. 进入持续轮询循环，直到收到停止信号或 ringbuf 出错。
-17. cleanup 阶段释放 BPF/perf/ringbuf 资源，补尾段，输出 summary，关闭日志，释放内存。
-
-## 12. 用户态符号解析设计
-
-### 内核符号
-
-`load_kernel_symbols()`：
-
-1. 分配最多 `MAX_KERNEL_SYMBOLS` 个 `kernel_symbol`。
-2. 打开 `/proc/kallsyms`。
-3. 逐行读取 `addr type name`。
-4. 跳过解析失败或地址为 0 的条目。
-5. 保存地址和符号名。
-6. 按地址排序。
-
-`resolve_kernel_symbol()`：
-
-1. 对排序后的 `kernel_symbols` 做二分。
-2. 找到不大于 IP 的最近符号。
-3. 输出符号名。
-4. 找不到时返回 0，调用方会输出十六进制地址。
-
-### 用户态符号
-
-`load_user_symbols_for_targets()`：
-
-1. 遍历所有目标线程。
-2. 按 TGID 去重，避免同一进程重复加载。
-3. 对每个 TGID 调用 `load_user_symbols_for_tgid()`。
-4. 最后按地址排序 `user_symbols`。
-
-`load_user_symbols_for_tgid()`：
-
-1. 读取 `/proc/<tgid>/maps`。
-2. 只处理可执行映射，即权限字符串第三位为 `x`。
-3. 只处理有真实文件路径的映射。
-4. 对每个映射调用 `load_elf_symbols(path, start, end, offset)`。
-
-`load_elf_symbols()`：
-
-1. 打开 ELF 文件。
-2. 用 libelf 读取 ELF header。
-3. 根据映射起点和 offset 计算 `load_bias`。
-4. 遍历 section。
-5. 只处理 `SHT_SYMTAB` 和 `SHT_DYNSYM`。
-6. 调用 `load_symbols_from_section()`。
-
-`load_symbols_from_section()`：
-
-1. 读取符号表数据。
-2. 遍历每个符号。
-3. 只保留 `STT_FUNC` 且 `st_value != 0` 的函数符号。
-4. ET_EXEC 使用原始 `sym.st_value`。
-5. PIE/共享库使用 `load_bias + sym.st_value`。
-6. 确保计算出的地址落在当前 executable mapping 范围内。
-7. 调用 `add_user_symbol()` 保存地址、模块范围和符号名。
-
-`resolve_user_symbol()`：
-
-1. 对排序后的 `user_symbols` 做二分，找到不大于 IP 的最近符号。
-2. 从该位置向前查找，直到符号地址离开该模块范围。
-3. 如果 IP 落在符号的 `module_start/module_end` 内，则输出该符号名。
-4. 找不到时返回 0，调用方输出十六进制地址。
-
-## 13. 栈文本生成
-
-### `resolve_stack()`
-
-输入 `stack_snapshot`，输出二维字符串数组。
-
-流程：
-
-1. 读取 `snapshot->depth`，最多处理 `MAX_STACK_DEPTH`。
-2. 如果是内核栈，优先调用 `resolve_kernel_symbol()`。
-3. 如果是用户栈，优先调用 `resolve_user_symbol()`。
-4. 无法解析时输出 `0x...`。
-5. IP 为 0 时输出 `-`。
-
-### `should_skip_kernel_frame()`
-
-过滤 BPF tracepoint 和调度框架产生的非业务内核帧。
-
-前缀过滤：
-
-- `__pfx_`
-- `__bpf_trace_`
-- `bpf_trace_run`
-- `bpf_prog_`
-- `__traceiter_`
-- `trace_event_raw_event_`
-- `perf_trace_`
-
-精确过滤：
-
-- `schedule`
-- `__schedule`
-- `context_switch`
-- `finish_task_switch`
-
-### `format_stack_text()`
-
-把 `stack_snapshot` 转为日志中的分号分隔文本：
-
-1. 调用 `resolve_stack()`。
-2. 内核栈跳过 `should_skip_kernel_frame()` 命中的帧。
-3. 用 `;` 拼接剩余符号。
-4. 文本过长时安全截断。
-
-## 14. CALL 日志生成设计
-
-### 调用栈来源
-
-`build_sample_call_frames()` 生成 CALL 生命周期使用的栈帧：
-
-1. 优先解析用户栈。
-2. 用户栈有效时，把 BPF 返回的栈顺序反转成从栈底到栈顶。
-3. 如果用户栈为空，解析内核栈。
-4. 内核栈路径会过滤 tracepoint 和调度框架帧。
-5. 若两者都无有效帧，本次样本不能生成 CALL。
-
-### `handle_sample_event()`
-
-处理一条 onCPU 样本：
-
-1. 根据 TID 找到 `thread_state`。
-2. 学习或校验 `task_start_time_ns`。
-3. 如果任务身份变化，flush 当前观测栈。
-4. 检查 `sample_seq` 是否连续；若断档，flush 并计入 `LOSS_SAMPLE_GAP`。
-5. 生成完整用户栈文本和内核栈文本。
-6. 调用 `build_sample_call_frames()` 得到本次调用栈。
-7. 如果本次没有有效栈，flush 当前观测栈。
-8. 与上一份活跃栈比较公共前缀：
-   - 公共前缀帧继续活跃，更新 `last_cpu`、`samples` 和最近完整栈文本。
-   - 旧栈中公共前缀之后的帧输出 `reason=exit complete=1`。
-9. 对新出现的帧创建 `observed_frame`。
-10. 更新 `observed.depth` 和 `last_sample_seq`。
-11. 从栈顶到栈底输出当前活跃帧的 `reason=sample complete=0`。
-
-### `record_call()`
-
-实际输出一条 CALL 日志。
-
-计算：
+整体数据流是：
 
 ```text
-cpu_dur = exit_cpu - frame->enter_cpu
+命令行 TID
+  -> 用户态读取 TID/TGID/启动时间窗口
+  -> 写入 BPF target_tids map
+  -> BPF 在 sched_switch / sched_wakeup / perf_event 中匹配目标线程
+  -> BPF 采集 CPU 时间、offCPU 时间、用户栈、内核栈
+  -> BPF 通过 ringbuf 发送事件
+  -> 用户态 ring_buffer__poll 读取事件
+  -> 用户态解析符号、分类 WAIT、维护 CALL 栈生命周期
+  -> 写入 cpu/call/wait/summary 四个日志
 ```
 
-跳过规则：
+## 3. 目标线程配置
 
-- `caller=<root>` 的根帧不输出。
-- 对未完成帧，如果 `cpu_dur=0` 且 `samples<=1`，认为信息量太低，不输出。
+### 要解决的问题
 
-输出字段：
+用户启动程序时传入的是一个或多个 TID。BPF 采集时会在系统所有调度事件和 perf event 中运行，因此必须快速判断当前 task 是否是目标线程。同时还要避免 TID 被复用后误采集新线程。
 
-- `tid`
-- `ts`
-- `reason`
-- `caller`
-- `callee`
-- `depth`
-- `cpu_at`
-- `cpu_dur`
-- `samples`
-- `complete`
-- `stack`
+### 用户态怎样准备目标
+
+`main()` 对每个命令行参数做这些处理：
+
+1. 用 `strtol()` 解析 TID。
+2. 调用 `read_tgid()` 读取 `/proc/<tid>/status` 中的 `Tgid`。
+3. 检查 TID 是否重复。
+4. 为该 TID 分配一个连续的 `slot`。
+5. 调用 `read_start_time_window()` 读取 `/proc/<tid>/stat` 的第 22 个字段 start tick，并换算成纳秒窗口。
+
+用户态保存的结构是：
+
+```c
+struct thread_state {
+    int tid;
+    int tgid;
+    unsigned int slot;
+    unsigned long long task_start_time_ns;
+    unsigned long long cpu_total;
+    unsigned long long offcpu_total;
+    unsigned long long runq_total;
+    unsigned long long wait[WAIT_CLASS_COUNT];
+    unsigned long long incomplete_offcpu;
+    unsigned long long local_loss[LOSS_COUNTER_COUNT];
+    struct observed_stack observed;
+};
+```
+
+其中：
+
+- `tid` 用来和 BPF 事件关联。
+- `tgid` 用来读取目标进程的 maps 和 ELF 符号。
+- `slot` 是 BPF array map 的下标。
+- `task_start_time_ns` 是 BPF 事件返回后用户态学习到的精确任务身份。
+- 后面的字段用于统计和汇总。
+
+### 写入 BPF 的数据结构
+
+用户态在 `configure_targets()` 中写入 `target_tids` map：
+
+```c
+struct target_value {
+    unsigned int slot;
+    unsigned long long start_time_min_ns;
+    unsigned long long start_time_max_ns;
+    unsigned long long exact_start_time_ns;
+};
+```
+
+map 设计：
+
+```text
+target_tids:
+  key   = tid
+  value = target_value
+```
+
+BPF 侧使用 TID 做 hash 查找，查到后再用启动时间确认身份。`exact_start_time_ns` 初始为 0，BPF 第一次确认目标线程后会写入 `task->start_time`，后续必须精确匹配。
+
+### BPF 怎样匹配目标线程
+
+BPF 中的 `match_target_task()` 做匹配：
+
+1. 从 `task_struct` 读取 `pid`，这个 pid 对线程来说就是 TID。
+2. 用 TID 查 `target_tids`。
+3. 读取 `task->start_time`。
+4. 如果 `exact_start_time_ns` 已经存在，则要求完全相等。
+5. 如果还没有精确值，则要求 start time 落在用户态传入的 tick 窗口内，然后把精确值写回 map。
+6. 检查 slot 合法。
+7. 填充 BPF 内部临时结构：
+
+```c
+struct target_info {
+    unsigned int tid;
+    unsigned int slot;
+    unsigned long long task_start_time_ns;
+};
+```
+
+这个 `target_info` 不跨事件保存，只是当前 BPF 程序执行过程中的临时身份信息。
+
+## 4. CPU 时间片采集
+
+### 采集在哪里发生
+
+CPU 时间片采集发生在 BPF 的 `tp_btf/sched_switch`：
+
+```c
+SEC("tp_btf/sched_switch")
+int BPF_PROG(handle_sched_switch, bool preempt,
+             struct task_struct *prev,
+             struct task_struct *next,
+             unsigned int prev_state)
+```
+
+`sched_switch` 每次 CPU 从一个线程切换到另一个线程时触发：
+
+- `prev` 是被切出 CPU 的线程。
+- `next` 是被切入 CPU 的线程。
+
+### BPF 存在哪里
+
+BPF 为每个目标线程维护一个 onCPU 状态：
+
+```c
+struct thread_cpu_record {
+    unsigned int tid;
+    unsigned int last_cpu;
+    unsigned int oncpu_active;
+    unsigned long long task_start_time_ns;
+    unsigned long long on_start_ns;
+    unsigned long long oncpu_ns;
+    unsigned long long sample_seq;
+};
+```
+
+它保存在：
+
+```text
+thread_records:
+  type  = BPF_MAP_TYPE_ARRAY
+  key   = slot
+  value = thread_cpu_record
+```
+
+字段含义：
+
+- `on_start_ns`：当前这次上 CPU 的开始时间。
+- `oncpu_active`：当前是否正在 CPU 上运行。
+- `oncpu_ns`：已经完成的 CPU 时间累计值。
+- `last_cpu`：最近运行的 CPU 编号。
+- `sample_seq`：onCPU 栈采样序号，后面 CALL 会用。
+
+### 切入 CPU 时怎样处理
+
+当 `next` 是目标线程时，BPF 做：
+
+1. 调用 `lookup_thread_record()` 取得该线程的 `thread_cpu_record`。
+2. 先调用 `close_offcpu_interval()` 关闭它之前的 offCPU 等待区间。
+3. 设置：
+
+```c
+record->on_start_ns = now;
+record->oncpu_active = 1;
+record->last_cpu = cpu;
+```
+
+这里的 `now` 来自 `bpf_ktime_get_ns()`，`cpu` 来自 `bpf_get_smp_processor_id()`。
+
+### 切出 CPU 时怎样处理
+
+当 `prev` 是目标线程时，BPF 调用 `close_oncpu_slice()`：
+
+1. 检查 `record->oncpu_active` 和 `record->on_start_ns`。
+2. 计算：
+
+```text
+duration = now - record->on_start_ns
+```
+
+3. 累加：
+
+```c
+record->oncpu_ns += duration;
+record->oncpu_active = 0;
+record->last_cpu = cpu;
+```
+
+4. 申请 ringbuf 事件：
+
+```c
+struct oncpu_slice_event {
+    struct monitor_event_header header;
+    unsigned int cpu;
+    unsigned int reserved;
+    unsigned long long start_ns;
+    unsigned long long end_ns;
+    unsigned long long duration_ns;
+    unsigned long long thread_cpu_after_ns;
+};
+```
+
+5. 填入：
+
+- `start_ns = record->on_start_ns`
+- `end_ns = now`
+- `duration_ns = duration`
+- `thread_cpu_after_ns = record->oncpu_ns`
+- `cpu = 当前 CPU`
+
+6. 用 `bpf_ringbuf_submit()` 发送给用户态。
+
+如果 ringbuf 没有空间，则计入：
+
+```text
+LOSS_ONCPU_RINGBUF
+```
+
+### 用户态什么时候处理
+
+用户态主循环一直调用：
+
+```c
+ring_buffer__poll(rb, 100)
+```
+
+当 ringbuf 中有 `EVENT_ONCPU_SLICE` 时，`handle_bpf_event()` 分发到 `handle_cpu_event()`。
+
+### 用户态怎样处理
+
+`handle_cpu_event()` 做：
+
+1. 根据 `event->header.tid` 找到 `thread_state`。
+2. 保存 `task_start_time_ns`。
+3. 更新：
+
+```c
+thread->cpu_total = event->thread_cpu_after_ns;
+```
+
+4. 写入 `thread_cpu_monitor_cpu.log`：
+
+```text
+type=CPU tid=... cpu=... start=... end=... dur=... cpu_total=... complete=1
+```
+
+### 退出时未闭合 CPU 怎样处理
+
+如果监控停止时线程还在 CPU 上，BPF 不一定有机会收到下一次 `sched_switch` 来关闭时间片。用户态 cleanup 阶段调用 `account_open_oncpu_tail()`：
+
+1. 从 BPF `thread_records` 读取当前记录。
+2. 如果 `oncpu_active=1`，用用户态 `CLOCK_MONOTONIC` 取 stop 时间。
+3. 计算 `stop_ns - record.on_start_ns`。
+4. 补写一条：
+
+```text
+type=CPU ... complete=0
+```
+
+5. 计入 `LOSS_ONCPU_TAIL_INCOMPLETE`。
+
+## 5. onCPU 栈采样和 CALL 日志
+
+### 采集在哪里发生
+
+onCPU 栈采样发生在 BPF 的 perf event 程序：
+
+```c
+SEC("perf_event")
+int sample_oncpu_stack(struct bpf_perf_event_data *ctx)
+```
+
+用户态在 `attach_samplers()` 中为每个目标 TID 打开 perf event：
+
+1. 优先打开 `PERF_COUNT_SW_TASK_CLOCK`，按线程 CPU 时间采样。
+2. 如果失败，回退到 `PERF_COUNT_HW_CPU_CYCLES`。
+3. 把 BPF 程序 `sample_oncpu_stack` 附加到 perf event。
+4. `ioctl(PERF_EVENT_IOC_ENABLE)` 启用采样器。
+
+默认采样频率由：
+
+```c
+#define DEFAULT_SAMPLE_HZ 500
+```
+
+控制。
+
+### BPF 采集什么
+
+perf event 触发时，BPF 做：
+
+1. 读取当前 task。
+2. 用 `match_target_task()` 判断是否目标线程。
+3. 读取 `thread_cpu_record`。
+4. 只有在线程当前 onCPU 时才采样：
+
+```c
+if (!record || !record->oncpu_active || record->on_start_ns == 0)
+    return 0;
+```
+
+5. 计算采样点线程 CPU 时间：
+
+```text
+sample_thread_cpu_ns = record->oncpu_ns + (now - record->on_start_ns)
+```
+
+6. 取出并递增采样序号：
+
+```c
+sample_seq = record->sample_seq++;
+```
+
+7. 通过 `bpf_get_stack()` 采集两份栈：
+
+- 用户栈：`BPF_F_USER_STACK`
+- 内核栈：flags 为 0
+
+采集结果放在：
+
+```c
+struct stack_snapshot {
+    unsigned int depth;
+    unsigned long long ips[MAX_STACK_DEPTH];
+};
+```
+
+其中 `ips` 是原始指令地址，`depth` 是有效地址数量。
+
+### BPF 怎样发送到用户态
+
+BPF 申请并发送：
+
+```c
+struct oncpu_sample_event {
+    struct monitor_event_header header;
+    unsigned long long sample_seq;
+    unsigned long long sample_thread_cpu_ns;
+    struct stack_snapshot user_stack;
+    struct stack_snapshot kernel_stack;
+};
+```
+
+发送前填入：
+
+- `header.type = EVENT_ONCPU_SAMPLE`
+- `header.tid`
+- `header.task_start_time_ns`
+- `header.timestamp_ns`
+- `sample_seq`
+- `sample_thread_cpu_ns`
 - `user_stack`
 - `kernel_stack`
 
-### `close_observed_stack()`
+ringbuf reserve 失败时计入 `LOSS_ONCPU_RINGBUF`。栈采集返回负错误时分别计入：
 
-关闭当前线程全部活跃 CALL 帧。
+- `LOSS_ONCPU_USER_STACK`
+- `LOSS_ONCPU_KERNEL_STACK`
 
-使用场景：
+### 用户态什么时候处理
 
-- 样本断档。
-- 当前样本没有有效栈。
-- 目标身份变化。
-- 监控退出。
+用户态 poll 到 `EVENT_ONCPU_SAMPLE` 后，由 `handle_bpf_event()` 调用：
 
-`complete=1` 时输出 `reason=exit`；`complete=0` 时输出 `reason=flush`。
+```c
+handle_sample_event(data);
+```
 
-### `close_observed_stack_at_wait()`
+### 用户态先怎样解析栈地址
 
-线程切出 CPU 后，如果 WAIT 阻塞点用户栈显示已经进入明确等待 API，则用切出点栈关闭已经离开的 onCPU 栈帧。
+BPF 给用户态的是地址，不是函数名。用户态启动时会预加载符号表：
 
-逻辑：
+内核符号：
 
-1. 如果当前没有活跃 CALL 栈，返回。
-2. 解析 offCPU 切出点用户栈，并反转为从栈底到栈顶。
-3. 如果栈里没有 wait API token，返回。
-4. 与当前活跃 CALL 栈比较公共前缀。
-5. 公共帧更新 `last_cpu` 到切出时 CPU 时间。
-6. 公共前缀之后的旧帧输出 `reason=exit complete=1`。
-7. 保留公共前缀作为仍活跃帧。
+```c
+struct kernel_symbol {
+    unsigned long long addr;
+    char name[MAX_SYMBOL_LEN];
+};
+```
 
-这样可以减少线程进入等待 API 后，旧 CPU 调用帧迟迟不退出的问题。
+来源：`/proc/kallsyms`。
 
-## 15. WAIT 日志生成设计
+用户态符号：
 
-### `handle_wait_event()`
+```c
+struct user_symbol {
+    unsigned long long addr;
+    unsigned long long module_start;
+    unsigned long long module_end;
+    char name[MAX_SYMBOL_LEN];
+};
+```
 
-处理一条 `offcpu_complete_event`：
+来源：
+
+```text
+/proc/<tgid>/maps
+  -> 找到可执行映射
+  -> 打开映射对应 ELF 文件
+  -> 读取 SHT_SYMTAB / SHT_DYNSYM
+  -> 保存 STT_FUNC 函数符号
+```
+
+处理样本时，用户态调用 `resolve_stack()`：
+
+1. 遍历 `stack_snapshot.ips[0, depth)`。
+2. 用户栈地址用 `resolve_user_symbol()` 查 `user_symbols`。
+3. 内核栈地址用 `resolve_kernel_symbol()` 查 `kernel_symbols`。
+4. 查不到时输出 `0x...`。
+5. IP 为 0 时输出 `-`。
+
+然后 `format_stack_text()` 把栈变成分号分隔字符串：
+
+```text
+func_a;func_b;func_c
+```
+
+内核栈会过滤 BPF tracepoint 和调度框架帧，例如 `bpf_prog_`、`__traceiter_`、`schedule`、`finish_task_switch`。
+
+### 用户态怎样生成 CALL 调用关系
+
+用户态不是简单地把每个样本原样打印，而是维护“当前活跃调用栈”：
+
+```c
+struct observed_frame {
+    unsigned long long enter_cpu;
+    unsigned long long last_cpu;
+    unsigned int samples;
+    char caller[MAX_SYMBOL_LEN];
+    char callee[MAX_SYMBOL_LEN];
+    char stack[MAX_STACK_TEXT_LEN];
+    char user_stack[MAX_STACK_TEXT_LEN];
+    char kernel_stack[MAX_STACK_TEXT_LEN];
+};
+
+struct observed_stack {
+    unsigned long long last_sample_seq;
+    int depth;
+    struct observed_frame frames[MAX_STACK_DEPTH];
+};
+```
+
+它保存在每个线程的：
+
+```c
+thread_state.observed
+```
+
+### `handle_sample_event()` 的完整处理过程
+
+处理一个 onCPU 样本时：
 
 1. 根据 TID 找到 `thread_state`。
-2. 学习 `task_start_time_ns`。
-3. 调用 `close_observed_stack_at_wait()`，用阻塞点栈辅助关闭 CALL 栈。
-4. 累加 `offcpu_total`。
-5. 累加 `runq_total`。
-6. 如果没有 wakeup，累加 `incomplete_offcpu`。
-7. 把用户栈和内核栈格式化成文本。
-8. 如果 `runnable_wait` 为真，等待类型直接为 `SCHED`。
-9. 否则调用 `classify_wait()` 根据阻塞点栈分类。
-10. 把 `blocked_ns` 累加到对应 wait 类型。
-11. 输出 `WAIT` 日志。
+2. 如果 `thread_state.task_start_time_ns` 为空，就从事件中学习。
+3. 如果事件里的任务身份与当前保存的不一致，说明目标身份变化，先 flush 当前 CALL 栈。
+4. 检查 `sample_seq` 是否连续：
+   - 连续：继续处理。
+   - 不连续：说明中间样本丢了，flush 当前 CALL 栈，并计入 `LOSS_SAMPLE_GAP`。
+5. 把本次用户栈和内核栈格式化成字符串，保存为完整栈文本。
+6. 调用 `build_sample_call_frames()` 得到本次用于 CALL 生命周期比较的栈帧。
 
-### 等待分类
+`build_sample_call_frames()` 的规则：
 
-WAIT 分类依赖阻塞点用户栈和内核栈中的函数名。原因是调度状态位只能说明线程是否 runnable 或 blocked，不能区分 futex 锁等待、IO 等待、sleep、poll 等具体原因。
+1. 优先使用用户栈。
+2. 用户栈有效时，把 BPF 栈顺序反转成从栈底到栈顶。
+3. 如果用户栈为空，则使用内核栈。
+4. 内核栈会过滤非业务帧。
+5. 如果两者都无有效帧，本次样本不能生成 CALL。
 
-`classify_wait()` 的优先级：
+然后用户态把“本次栈”和“上一次活跃栈”比较：
+
+1. 从栈底开始比较公共前缀。
+2. 公共前缀里的帧表示仍然活跃：
+   - 更新 `last_cpu`。
+   - `samples++`。
+   - 更新最近的 `user_stack/kernel_stack` 文本。
+3. 上一次栈中公共前缀之后的帧表示已经离开：
+   - 输出 `reason=exit complete=1`。
+4. 本次栈中新出现的帧创建新的 `observed_frame`：
+   - `enter_cpu = sample_thread_cpu_ns`
+   - `last_cpu = sample_thread_cpu_ns`
+   - `samples = 1`
+   - 填充 `caller/callee/stack/user_stack/kernel_stack`
+5. 更新 `observed.depth` 和 `observed.last_sample_seq`。
+6. 对当前活跃帧输出实时 `CALL reason=sample complete=0`。
+
+### CALL 日志输出什么
+
+`record_call()` 输出：
+
+```text
+type=CALL tid=... ts=... reason=... caller=... callee=... depth=...
+cpu_at=... cpu_dur=... samples=... complete=...
+stack=... user_stack=... kernel_stack=...
+```
+
+其中：
+
+- `cpu_at` 是当前样本或退出点的线程累计 CPU 时间。
+- `cpu_dur = cpu_at - enter_cpu`。
+- `samples` 是这个栈帧连续被观测到的样本数量。
+- `reason=sample` 表示实时样本输出。
+- `reason=exit` 表示后续样本中这个帧消失。
+- `reason=flush` 表示因为停止监控、断档、身份变化等原因强制关闭。
+
+根帧 `<root>` 不输出。未完成且只有单样本零耗时的帧也不输出，避免日志里出现没有信息量的记录。
+
+### 线程进入等待时怎样辅助关闭 CALL
+
+当线程切出 CPU 后，BPF 会发送 WAIT 事件。用户态处理 WAIT 时，会调用：
+
+```c
+close_observed_stack_at_wait()
+```
+
+它使用 WAIT 的切出点用户栈来判断线程是否已经进入明确等待 API，例如：
+
+- `pthread_mutex_lock`
+- `futex`
+- `clock_nanosleep`
+- `poll`
+- `read`
+
+如果切出点栈命中这些等待 API，用户态会把当前 CALL 栈中已经不在切出点栈上的帧输出为 `reason=exit complete=1`。这样 CALL 日志不会把已经进入等待的旧 CPU 调用帧继续错误地保持为活跃状态。
+
+## 6. offCPU 等待采集和 WAIT 日志
+
+### 采集在哪里发生
+
+WAIT 由两个 BPF tracepoint 配合实现：
+
+- `sched_switch`：记录线程什么时候离开 CPU、什么时候再次运行。
+- `sched_wakeup`：记录线程什么时候从 blocked 变成 runnable。
+
+完整 WAIT 日志不能在切出 CPU 时立即输出，因为那时还不知道线程什么时候再次运行，也不知道完整 offCPU 时间。BPF 先把切出状态保存起来，等线程下次切入 CPU 时再发送完整事件。
+
+### BPF 切出 CPU 时采集什么
+
+当 `sched_switch` 中的 `prev` 是目标线程时，BPF 调用：
+
+```c
+start_offcpu_interval(ctx, &prev_info, record, now, runnable_wait)
+```
+
+保存到：
+
+```c
+struct offcpu_state {
+    unsigned int tid;
+    unsigned int stack_ready;
+    unsigned long long task_start_time_ns;
+    unsigned long long switch_out_ns;
+    unsigned long long wakeup_ns;
+    unsigned long long thread_cpu_at_switch_out_ns;
+    unsigned char wakeup_seen;
+    unsigned char runnable_wait;
+    unsigned char reserved[6];
+    struct stack_snapshot user_stack;
+    struct stack_snapshot kernel_stack;
+};
+```
+
+它位于：
+
+```text
+offcpu_states:
+  type  = BPF_MAP_TYPE_ARRAY
+  key   = slot
+  value = offcpu_state
+```
+
+切出时保存：
+
+- `tid`
+- `task_start_time_ns`
+- `switch_out_ns = now`
+- `thread_cpu_at_switch_out_ns = record->oncpu_ns`
+- `runnable_wait`
+- `wakeup_seen`
+- 切出点用户栈
+- 切出点内核栈
+
+### 为什么切出时要采集阻塞点栈
+
+阻塞点就是线程离开 CPU 的那个时刻。如果等线程再次运行时再采栈，采到的是恢复运行后的栈，不再是阻塞发生时的栈。因此 offCPU 的用户栈和内核栈必须在 `prev` 切出 CPU 时采集。
+
+### BPF 怎样采集 offCPU 栈
+
+offCPU 栈采集不能把两个大 `stack_snapshot` 直接放在 BPF 栈上，因此使用 per-CPU scratch map：
+
+```text
+stack_scratch:
+  type  = BPF_MAP_TYPE_PERCPU_ARRAY
+  key   = SCRATCH_USER / SCRATCH_KERNEL
+  value = stack_snapshot
+```
+
+流程：
+
+1. 从 `offcpu_states[slot]` 取出状态。
+2. 先写入切出时间和基本状态。
+3. 清空 `state->user_stack` 和 `state->kernel_stack`。
+4. 从 `stack_scratch` 取出用户栈缓存和内核栈缓存。
+5. 调用 `capture_stack()`：
+   - 用户栈 flags 是 `BPF_F_USER_STACK`。
+   - 内核栈 flags 是 0。
+6. 重新 lookup `offcpu_states[slot]`。
+7. 确认 `switch_out_ns/tid/task_start_time_ns` 仍然匹配本次切出。
+8. 把 scratch 里的栈拷贝到 `offcpu_state`。
+9. 设置 `stack_ready=1`。
+
+如果栈采集失败，BPF 会计入：
+
+- `LOSS_OFFCPU_USER_STACK`
+- `LOSS_OFFCPU_KERNEL_STACK`
+
+### BPF 怎样记录 wakeup
+
+当目标线程被唤醒时，`sched_wakeup` 触发：
+
+1. `match_target_task()` 判断被唤醒线程是否目标。
+2. 读取 `offcpu_states[slot]`。
+3. 如果当前存在未闭合 offCPU 区间，并且 TID 和任务身份匹配，且还没有 wakeup，则写入：
+
+```c
+state->wakeup_ns = now;
+state->wakeup_seen = 1;
+```
+
+这个事件不发送日志，只保存 blocked 结束时间。
+
+### BPF 切入 CPU 时怎样形成 WAIT 事件
+
+当目标线程作为 `next` 再次切入 CPU 时，BPF 调用：
+
+```c
+close_offcpu_interval(&next_info, now)
+```
+
+它从 `offcpu_states[slot]` 取出之前保存的切出状态，然后构造：
+
+```c
+struct offcpu_complete_event {
+    struct monitor_event_header header;
+    unsigned long long switch_out_ns;
+    unsigned long long switch_in_ns;
+    unsigned long long offcpu_ns;
+    unsigned long long blocked_ns;
+    unsigned long long runqueue_wait_ns;
+    unsigned long long thread_cpu_at_switch_out_ns;
+    unsigned char wakeup_seen;
+    unsigned char runnable_wait;
+    unsigned char reserved[6];
+    struct stack_snapshot user_stack;
+    struct stack_snapshot kernel_stack;
+};
+```
+
+计算规则：
+
+```text
+offcpu = switch_in - switch_out
+```
+
+如果是 runnable wait：
+
+```text
+blocked = 0
+runq = offcpu
+```
+
+如果观察到 wakeup：
+
+```text
+blocked = wakeup - switch_out
+runq = switch_in - wakeup
+```
+
+如果没有 wakeup：
+
+```text
+blocked = offcpu
+runq = 0
+```
+
+然后 BPF 把切出点用户栈和内核栈一起放进 `offcpu_complete_event`，通过 ringbuf 发给用户态。发送后把 `state->switch_out_ns` 置 0，表示这个 offCPU 状态已关闭。
+
+### 用户态什么时候处理 WAIT
+
+用户态 poll 到 `EVENT_OFFCPU_COMPLETE` 后，`handle_bpf_event()` 调用：
+
+```c
+handle_wait_event(data);
+```
+
+### 用户态怎样处理 WAIT
+
+`handle_wait_event()` 做：
+
+1. 根据 TID 找到 `thread_state`。
+2. 保存事件中的 `task_start_time_ns`。
+3. 用切出点用户栈调用 `close_observed_stack_at_wait()`，辅助关闭 CALL 栈。
+4. 累加：
+
+```c
+thread->offcpu_total += event->offcpu_ns;
+thread->runq_total += event->runqueue_wait_ns;
+```
+
+5. 如果 `event->wakeup_seen` 为 0，说明 blocked/runq 拆分不完整，累加：
+
+```c
+thread->incomplete_offcpu += event->offcpu_ns;
+```
+
+6. 把 `event->user_stack` 和 `event->kernel_stack` 转成符号文本。
+7. 判断等待类型。
+8. 把 `blocked_ns` 累加到对应 WAIT 类型。
+9. 输出 `thread_cpu_monitor_wait.log`。
+
+### WAIT 怎样分类
+
+如果 `event->runnable_wait` 为真，直接分类为：
+
+```text
+SCHED
+```
+
+否则调用 `classify_wait(user_stack_text, kernel_stack_text)` 根据阻塞点栈中的符号 token 分类。
+
+分类优先级：
 
 1. `LOCK`
 2. `IO`
@@ -772,131 +757,219 @@ WAIT 分类依赖阻塞点用户栈和内核栈中的函数名。原因是调度
 
 `LOCK` token：
 
-- `futex`
-- `mutex`
-- `rwsem`
-- `rtmutex`
-- `pthread_mutex`
-- `pthread_rwlock`
-- `lll_lock`
+```text
+futex mutex rwsem rtmutex pthread_mutex pthread_rwlock lll_lock
+```
 
 `IO` token：
 
-- `io_schedule`
-- `vfs_read`
-- `vfs_write`
-- `ksys_read`
-- `ksys_write`
-- `pipe_read`
-- `pipe_write`
-- `tcp_recvmsg`
-- `tcp_sendmsg`
-- `sock_recvmsg`
-- `sock_sendmsg`
-- `filemap_read`
-- `submit_bio`
-- `blk_mq_`
+```text
+io_schedule vfs_read vfs_write ksys_read ksys_write
+pipe_read pipe_write tcp_recvmsg tcp_sendmsg
+sock_recvmsg sock_sendmsg filemap_read submit_bio blk_mq_
+```
 
 `SCHED` token：
 
-- `nanosleep`
-- `clock_nanosleep`
-- `hrtimer_nanosleep`
-- `common_nsleep`
-- `schedule_timeout`
-- `schedule_hrtimeout`
-- `do_nanosleep`
-- `poll`
-- `select`
-- `epoll`
-- `sleep`
-- `yield`
+```text
+nanosleep clock_nanosleep hrtimer_nanosleep common_nsleep
+schedule_timeout schedule_hrtimeout do_nanosleep
+poll select epoll sleep yield
+```
 
-如果没有命中任何 token，分类为 `UNKNOWN`。
+单靠调度状态位不能区分锁等待、IO 等待、sleep、poll 等原因，所以当前实现使用阻塞点函数名分类。
 
-## 16. CPU 日志生成设计
+### WAIT 日志输出什么
 
-### `handle_cpu_event()`
+输出格式：
 
-处理 `oncpu_slice_event`：
+```text
+type=WAIT tid=... out=... in=... offcpu=... blocked=... runq=... wait=... user_stack=... kernel_stack=...
+```
 
-1. 根据 TID 找到 `thread_state`。
-2. 更新 `task_start_time_ns`。
-3. 更新 `cpu_total = event->thread_cpu_after_ns`。
-4. 输出 `CPU` 日志。
+其中：
 
-日志字段：
+- `out` 来自 `switch_out_ns`。
+- `in` 来自 `switch_in_ns`。
+- `offcpu` 来自 BPF 计算的总 offCPU 时间。
+- `blocked` 是唤醒前等待。
+- `runq` 是唤醒后等待 CPU。
+- `wait` 是用户态分类结果。
+- `user_stack/kernel_stack` 是切出 CPU 时采集的阻塞点栈。
 
-- `tid`
-- `cpu`
-- `start`
-- `end`
-- `dur`
-- `cpu_total`
-- `complete=1`
+## 7. 符号解析功能
 
-退出时如果线程仍在 CPU 上，`account_open_oncpu_tail()` 会补一条 `complete=0` 的 CPU 尾段。
+### 为什么需要符号解析
 
-## 17. SUMMARY 和尾段处理
+BPF 采集到的栈是 IP 地址。如果直接打印地址，日志难以理解，也无法根据 `futex/read/nanosleep` 等函数名做 WAIT 分类。因此用户态在处理栈前会先加载内核和用户态符号表。
 
-### 退出触发
+### 内核符号怎样加载和使用
 
-程序持续运行，直到：
+加载位置：用户态启动阶段 `load_kernel_symbols()`。
+
+加载流程：
+
+1. 分配 `kernel_symbols` 数组。
+2. 打开 `/proc/kallsyms`。
+3. 逐行读取：
+
+```text
+addr type name
+```
+
+4. 跳过解析失败或地址为 0 的符号。
+5. 保存到：
+
+```c
+struct kernel_symbol {
+    unsigned long long addr;
+    char name[MAX_SYMBOL_LEN];
+};
+```
+
+6. 按 `addr` 排序。
+
+使用位置：`resolve_kernel_symbol()`。
+
+解析时用二分查找找到不大于当前 IP 的最近符号，输出符号名。找不到时返回失败，由调用方打印 `0x...`。
+
+### 用户态符号怎样加载和使用
+
+加载位置：用户态启动阶段 `load_user_symbols_for_targets()`。
+
+加载流程：
+
+1. 遍历所有目标线程。
+2. 使用 `thread_state.tgid` 按进程去重。
+3. 对每个目标进程读取 `/proc/<tgid>/maps`。
+4. 只选择可执行映射，即权限字符串中包含执行位。
+5. 只处理真实文件路径。
+6. 打开映射对应 ELF 文件。
+7. 读取 `SHT_SYMTAB` 和 `SHT_DYNSYM`。
+8. 只保存 `STT_FUNC` 函数符号。
+9. 根据 ELF 类型和映射 offset 计算运行时地址。
+10. 地址必须落在当前映射范围内。
+11. 保存到：
+
+```c
+struct user_symbol {
+    unsigned long long addr;
+    unsigned long long module_start;
+    unsigned long long module_end;
+    char name[MAX_SYMBOL_LEN];
+};
+```
+
+12. 所有目标进程处理完后，按 `addr` 排序。
+
+使用位置：`resolve_user_symbol()`。
+
+解析时先二分找到不大于 IP 的最近符号，再向前检查同一映射范围。这样可以避免不同模块地址范围带来的误匹配。
+
+## 8. SUMMARY 汇总
+
+### SUMMARY 什么时候生成
+
+`SUMMARY` 不在运行过程中实时输出，而是在程序退出 cleanup 阶段生成。退出原因可以是：
 
 - 收到 `SIGINT`。
 - 收到 `SIGTERM`。
 - ringbuf poll 出错。
+- 测试脚本用 `timeout` 停止程序。
 
-信号处理只设置全局 `stop=1`，主循环看到后进入 cleanup。
+信号处理函数只做一件事：
 
-### cleanup 资源释放顺序
+```c
+stop = 1;
+```
 
-1. 销毁 perf event link 并关闭 perf fd。
-2. 销毁 `sched_wakeup` link。
-3. 销毁 `sched_switch` link。
-4. drain ringbuf 中已经提交但未处理的事件。
-5. 释放 ringbuf。
-6. 补 CALL、CPU、offCPU 尾段。
-7. 输出 `SUMMARY`。
-8. 关闭日志。
-9. 释放符号表和线程状态。
-10. 销毁 BPF skeleton。
+主循环退出后进入 cleanup。
 
-### `account_open_oncpu_tail()`
+### cleanup 先处理什么
 
-退出时读取 BPF `thread_records`：
+cleanup 的关键顺序：
 
-1. 确认记录属于当前线程和任务身份。
-2. 确认 `oncpu_active` 且 `on_start_ns` 有效。
-3. 用用户态 `CLOCK_MONOTONIC` 估算 stop 时间。
-4. 计算未闭合 CPU 尾段。
-5. 输出 `type=CPU complete=0`。
-6. 计入 `LOSS_ONCPU_TAIL_INCOMPLETE`。
+1. 销毁 perf sampler，避免继续产生新采样。
+2. detach `sched_wakeup` 和 `sched_switch`。
+3. drain ringbuf，把已经提交的事件处理完。
+4. 释放 ringbuf。
+5. 处理未闭合尾段。
+6. 输出 summary。
+7. 关闭日志和释放内存。
 
-### `account_open_offcpu_tail()`
+### 未闭合 CALL 怎样处理
 
-退出时读取 BPF `offcpu_states`：
+如果 `thread_state.observed.depth > 0`，说明还有 CALL 帧没有正常退出。用户态：
 
-1. 确认有未闭合 offCPU 区间。
+1. 计入 `LOSS_ONCPU_TAIL_INCOMPLETE`。
+2. 调用 `close_observed_stack(thread, 0, stop_ns)`。
+3. 输出 `reason=flush complete=0` 的 CALL。
+
+### 未闭合 CPU 怎样处理
+
+`account_open_oncpu_tail()` 从 BPF `thread_records` 读取目标槽位：
+
+1. 确认记录属于当前 TID。
+2. 确认任务身份匹配。
+3. 确认 `oncpu_active=1`。
+4. 用用户态 `monotonic_now_ns()` 取 stop 时间。
+5. 计算 stop 到 `on_start_ns` 的时间。
+6. 输出一条 `complete=0` 的 CPU 日志。
+7. 计入 `LOSS_ONCPU_TAIL_INCOMPLETE`。
+
+### 未闭合 offCPU 怎样处理
+
+`account_open_offcpu_tail()` 从 BPF `offcpu_states` 读取目标槽位：
+
+1. 确认 `switch_out_ns != 0`。
 2. 确认 TID 和任务身份匹配。
-3. 用用户态 `CLOCK_MONOTONIC` 估算 stop 时间。
-4. 把 `stop - switch_out` 累加到 `incomplete_offcpu`。
+3. 用用户态 stop 时间估算未闭合 offCPU。
+4. 累加到 `thread_state.incomplete_offcpu`。
 5. 计入 `LOSS_OFFCPU_TAIL_INCOMPLETE`。
 
-### `print_summary()`
+### SUMMARY 怎样汇总
 
-输出每个目标线程的最终汇总：
+`print_summary()` 做：
 
-1. 读取 BPF `loss_counters`。
-2. 与用户态 `local_loss` 合并。
-3. 汇总所有 loss 分项得到 `loss`。
-4. 输出 CPU、offCPU、runqueue、各 WAIT 分类、incomplete_offcpu 和 loss 分项。
+1. 从 BPF `loss_counters` 读取该线程的 BPF loss。
+2. 与 `thread_state.local_loss` 相加。
+3. 累加所有 loss 分项得到 `loss`。
+4. 输出：
 
-## 18. 日志文件和字段
+```text
+type=SUMMARY tid=...
+cpu_total=...
+offcpu_total=...
+runq_total=...
+lock_wait=...
+io_wait=...
+sched_wait=...
+unknown_wait=...
+incomplete_offcpu=...
+loss=...
+loss_oncpu_ringbuf=...
+...
+```
 
-程序在当前工作目录生成四个日志。
+其中：
 
-### `thread_cpu_monitor_cpu.log`
+- `cpu_total` 来自 CPU 事件和退出尾段。
+- `offcpu_total` 来自 WAIT 事件。
+- `runq_total` 来自 WAIT 事件的 runqueue 部分。
+- `lock/io/sched/unknown_wait` 来自 WAIT 分类后的 blocked 时间。
+- `incomplete_offcpu` 来自缺少 wakeup 的 WAIT 和退出时未闭合 offCPU。
+
+## 9. 日志文件
+
+程序在当前目录生成四个日志文件。
+
+### CPU 日志
+
+文件：
+
+```text
+thread_cpu_monitor_cpu.log
+```
 
 示例：
 
@@ -904,9 +977,15 @@ WAIT 分类依赖阻塞点用户栈和内核栈中的函数名。原因是调度
 type=CPU tid=123 cpu=4 start=100000 end=120000 dur=20000 cpu_total=900000 complete=1
 ```
 
-`complete=0` 表示监控停止时补出来的未闭合 CPU 尾段。
+`complete=1` 表示来自 BPF `sched_switch` 的完整时间片。`complete=0` 表示退出时由用户态补的尾段。
 
-### `thread_cpu_monitor_call.log`
+### CALL 日志
+
+文件：
+
+```text
+thread_cpu_monitor_call.log
+```
 
 示例：
 
@@ -914,13 +993,13 @@ type=CPU tid=123 cpu=4 start=100000 end=120000 dur=20000 cpu_total=900000 comple
 type=CALL tid=123 ts=150000 reason=sample caller=main callee=foo depth=3 cpu_at=950000 cpu_dur=50000 samples=5 complete=0 stack=__libc_start_main;main;foo user_stack=foo;main;__libc_start_main kernel_stack=
 ```
 
-`reason`：
+### WAIT 日志
 
-- `sample`：实时采样输出。
-- `exit`：后续样本中该帧消失。
-- `flush`：监控停止、采样断档、身份变化或无有效栈时强制关闭。
+文件：
 
-### `thread_cpu_monitor_wait.log`
+```text
+thread_cpu_monitor_wait.log
+```
 
 示例：
 
@@ -928,17 +1007,13 @@ type=CALL tid=123 ts=150000 reason=sample caller=main callee=foo depth=3 cpu_at=
 type=WAIT tid=123 out=120000 in=180000 offcpu=60000 blocked=40000 runq=20000 wait=LOCK user_stack=pthread_mutex_lock;foo;main kernel_stack=futex_wait;do_futex;sys_futex
 ```
 
-字段：
+### SUMMARY 日志
 
-- `out`：切出 CPU 时间。
-- `in`：再次切入 CPU 时间。
-- `offcpu`：总 offCPU 时间。
-- `blocked`：唤醒前阻塞时间。
-- `runq`：唤醒后等待 CPU 时间。
-- `wait`：WAIT 分类。
-- `user_stack/kernel_stack`：阻塞点栈。
+文件：
 
-### `thread_cpu_monitor_summary.log`
+```text
+thread_cpu_monitor_summary.log
+```
 
 示例：
 
@@ -946,93 +1021,79 @@ type=WAIT tid=123 out=120000 in=180000 offcpu=60000 blocked=40000 runq=20000 wai
 type=SUMMARY tid=123 cpu_total=900000 offcpu_total=300000 runq_total=80000 lock_wait=120000 io_wait=50000 sched_wait=90000 unknown_wait=40000 incomplete_offcpu=10000 loss=0 loss_oncpu_ringbuf=0 loss_offcpu_ringbuf=0 loss_oncpu_user_stack=0 loss_oncpu_kernel_stack=0 loss_offcpu_user_stack=0 loss_offcpu_kernel_stack=0 loss_sample_gap=0 loss_oncpu_tail_incomplete=0 loss_offcpu_tail_incomplete=0
 ```
 
-`SUMMARY` 用于快速判断这次采集是否完整，并让测试脚本校验明细求和是否一致。
+## 10. 完整性计数
 
-## 19. 完整性设计
+完整性计数分两类。
 
-完整性信息分为 BPF 侧和用户态侧。
+BPF 侧通过 `loss_counters` 记录：
 
-BPF 侧 loss：
-
-- ringbuf 空间不足导致事件没有提交。
+- ringbuf reserve 失败。
 - `bpf_get_stack()` 返回负错误。
-- offCPU 状态关闭时发现切出点栈没有完成拷贝。
+- offCPU 关闭时发现切出点栈没有准备好。
 
-用户态侧 loss：
+用户态通过 `thread_state.local_loss` 记录：
 
-- `sample_seq` 不连续。
-- 退出时仍有未闭合 CALL/onCPU 状态。
-- 退出时仍有未闭合 offCPU 状态。
+- onCPU 采样序号断档。
+- 退出时 CALL/onCPU 未闭合。
+- 退出时 offCPU 未闭合。
 
-不计为 loss 的情况：
+空栈不一定是错误。例如纯用户态 CPU 样本中 `kernel_stack=` 为空是正常情况。只有 BPF 栈采集函数明确返回负错误时才计入栈采集 loss。
 
-- 内核栈为空但 `bpf_get_stack()` 没有返回负错误。
-- 用户栈为空但可以用内核栈生成 CALL。
-- 某些 WAIT 没有命中分类 token，被归为 `UNKNOWN`。
+## 11. 测试设计
 
-## 20. 测试设计
+### 基础测试
 
-### `make test`
+`make test` 会：
 
-执行内容：
+1. 编译 BPF 程序。
+2. 生成 skeleton。
+3. 编译用户态程序。
+4. 编译测试负载。
+5. 运行 `tools/test_check_log.sh`。
+6. 运行 `tools/test_args.sh`。
 
-- 编译 BPF 对象。
-- 生成 BPF skeleton。
-- 编译用户态监控程序。
-- 编译测试负载。
-- 运行 `tools/test_check_log.sh`。
-- 运行 `tools/test_args.sh`。
+### 真实采集 smoke
 
-### `tools/check_log.awk`
+`tools/run_smoke.sh` 会：
 
-基础一致性检查：
-
-- `CPU`：`end - start == dur`。
-- `CPU`：`complete` 只能是 `0` 或 `1`。
-- `CPU`：`cpu_total` 不能倒退。
-- `WAIT`：`in - out == offcpu`。
-- `WAIT`：`blocked + runq == offcpu`。
-- `WAIT`：必须包含 `user_stack` 和 `kernel_stack` 字段。
-- `WAIT`：`wait` 只能是 `LOCK/IO/SCHED/UNKNOWN`。
-- `CALL`：必须包含 `user_stack` 和 `kernel_stack` 字段。
-- `CALL`：必须包含 `ts` 和 `cpu_at`。
-- `CALL`：`reason` 只能是 `sample/exit/flush`。
-- `CALL`：`reason` 和 `complete` 必须匹配。
-- `CALL`：不能输出无信息量的未完成单样本零耗时记录。
-- `SUMMARY`：必须存在。
-- `SUMMARY`：CPU、offCPU、runqueue 和 WAIT 分类汇总必须与明细一致。
-
-按环境变量增强检查：
-
-- `REQUIRE_WAIT_COVERAGE=1`：要求 LOCK、IO、SCHED 都出现。
-- `REQUIRE_DEEP_CALL_STABILITY=1`：要求深调用测试中观察到 `busy_leaf` 样本。
-- `REQUIRE_ONCPU_KERNEL_STACK=1`：要求 CALL 中出现非空内核栈。
-- `REQUIRE_CALL_SAMPLES=1`：要求存在实时 `reason=sample`。
-
-### `tools/run_smoke.sh`
-
-运行流程：
-
-1. 编译项目。
-2. 创建临时目录。
-3. 启动指定测试负载。
-4. 从测试负载输出中提取目标 TID。
-5. 在临时目录中运行监控程序。
-6. 用 `timeout 5s` 停止监控。
-7. 允许监控退出码为 `0` 或 timeout 的 `124`。
-8. 调用 `check_log.awk` 校验四个日志。
+1. 启动指定测试负载。
+2. 从测试负载输出中读取目标 TID。
+3. 在临时目录运行监控程序。
+4. 用 `timeout 5s` 结束监控。
+5. 用 `tools/check_log.awk` 校验四个日志。
 
 场景：
 
-- `waits`：覆盖 LOCK、IO、SCHED WAIT 分类。
-- `deep`：覆盖深用户态调用栈和实时 CALL 样本。
-- `kernel`：覆盖 syscall/onCPU 内核栈采样。
+- `waits`：覆盖 LOCK、IO、SCHED 等 WAIT 分类。
+- `deep`：覆盖深层用户态调用栈和实时 CALL sample。
+- `kernel`：覆盖 syscall 场景中的 onCPU 内核栈。
 
-## 21. 已知边界
+### 日志校验
 
-- `CALL` 是采样估算，不是精确函数入口/返回追踪。
-- `CALL cpu_dur` 是 inclusive CPU 时间，父子帧不能直接相加。
-- WAIT 分类依赖符号解析和 token 规则，无法命中的等待会进入 `UNKNOWN`。
-- 如果系统限制 `/proc/kallsyms` 或栈采集，部分内核符号或内核栈可能为空。
-- 退出时补的 CPU/offCPU 尾段使用用户态 `CLOCK_MONOTONIC` 估算，与 BPF `bpf_ktime_get_ns()` 同源但仍属于退出时近似补偿。
-- 当前实现持续监测，不按固定轮数自动停止；测试脚本通过 `timeout` 控制测试时长。
+`tools/check_log.awk` 检查：
+
+- CPU：`end - start == dur`。
+- CPU：`cpu_total` 不倒退。
+- WAIT：`in - out == offcpu`。
+- WAIT：`blocked + runq == offcpu`。
+- WAIT：类型只能是 `LOCK/IO/SCHED/UNKNOWN`。
+- WAIT：必须包含 `user_stack` 和 `kernel_stack`。
+- CALL：必须包含 `reason`、`ts`、`cpu_at`、`user_stack`、`kernel_stack`。
+- CALL：`reason` 和 `complete` 必须匹配。
+- SUMMARY：CPU、offCPU、runqueue 和 WAIT 分类汇总必须与明细一致。
+
+通过环境变量可以要求特定覆盖：
+
+- `REQUIRE_WAIT_COVERAGE=1`
+- `REQUIRE_DEEP_CALL_STABILITY=1`
+- `REQUIRE_ONCPU_KERNEL_STACK=1`
+- `REQUIRE_CALL_SAMPLES=1`
+
+## 12. 当前实现边界
+
+- 程序持续监测，不按固定次数自动结束；测试通过 `timeout` 停止。
+- CALL 是采样估算，不是函数入口/返回 hook。
+- CALL 的 `cpu_dur` 是 inclusive CPU 时间，父子帧不能直接相加。
+- WAIT 分类依赖符号解析和 token 规则，未命中的等待会进入 `UNKNOWN`。
+- 如果系统限制 `/proc/kallsyms`、perf 或栈采集，部分符号或栈可能为空。
+- 退出时补尾段使用用户态 `CLOCK_MONOTONIC`，用于尽量补齐停止前未闭合的 CPU/offCPU 状态。
