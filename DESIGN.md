@@ -14,7 +14,6 @@
 
 ```text
 TID 参数
-  -> 用户态读取 /proc/<tid>/stat 的启动时间窗口
   -> 写入 BPF target_tids
   -> 用户态为每个 TID 初始化 thread_records[tid]
   -> BPF 在 sched_switch / sched_wakeup / task-clock perf_event 中匹配目标线程
@@ -26,7 +25,6 @@ TID 参数
 
 `include/thread_cpu_monitor.h` 只保留 BPF 和用户态都需要的协议结构。
 
-- `target_value`：目标 TID 的启动时间窗口和 BPF 学到的精确启动时间，用于避免 TID 复用误采。
 - `monitor_event_header`：三类 ringbuf 事件的公共头，包含类型、TID 和事件时间戳。
 - `stack_snapshot`：BPF 采集到的一份栈地址数组。
 - `thread_record`：BPF 每目标线程运行状态，key 直接使用 TID。
@@ -42,7 +40,7 @@ TID 参数
 
 ```text
 key   = TID
-value = target_value
+value = 1
 ```
 
 `thread_records`：
@@ -73,7 +71,7 @@ BPF perf event 程序只在线程处于 `THREAD_F_ONCPU` 时采样：
 - 用户栈。
 - 内核栈。
 
-用户态优先用用户栈构造调用链；用户栈为空时退化为内核栈。每个样本直接输出相邻 caller/callee。
+用户态分别把用户栈和内核栈都构造成调用链，并输出相邻 caller/callee；两条链路在日志里用 `source=USER` 和 `source=KERNEL` 区分。
 
 ## WAIT
 
@@ -105,7 +103,7 @@ runq = switch_in - wakeup
 
 `src/thread_cpu_monitor.c` 里的结构只服务实时处理：
 
-- `thread_state`：目标 TID、TGID 和实时 CPU 总量。
+- `target_tid_list`：目标 TID 列表。
 - `kernel_symbol` / `user_symbol`：地址到符号名解析。
 
 没有汇总结构，也没有采集完整性统计结构。

@@ -6,13 +6,15 @@
 
 char LICENSE[] SEC("license") = "Dual BSD/GPL";
 
+// 记录当前需要监控的目标 TID
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, MAX_TARGET_TIDS);
     __type(key, unsigned int);
-    __type(value, struct target_value);
+    __type(value, unsigned char);
 } target_tids SEC(".maps");
 
+// 保存每个目标 TID 的实时运行状态
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, MAX_TARGET_TIDS);
@@ -20,6 +22,7 @@ struct {
     __type(value, struct thread_record);
 } thread_records SEC(".maps");
 
+// 每 CPU 一个临时栈快照槽位
 struct {
     __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
     __uint(max_entries, SCRATCH_SLOTS);
@@ -27,12 +30,13 @@ struct {
     __type(value, struct stack_snapshot);
 } stack_scratch SEC(".maps");
 
+
 struct {
     __uint(type, BPF_MAP_TYPE_RINGBUF);
     __uint(max_entries, MONITOR_RINGBUF_BYTES);
 } events SEC(".maps");
 
-
+// 清空一份栈记录
 static __always_inline void clear_stack_snapshot(struct stack_snapshot *stack)
 {
     int i;
@@ -42,9 +46,7 @@ static __always_inline void clear_stack_snapshot(struct stack_snapshot *stack)
         stack->ips[i] = 0;
 }
 
-// 复制一份固定大小的栈快照。
-// BPF 不能使用普通 memcpy 处理这种 map value 到 ringbuf event 的复杂场景，
-// 这里用展开循环逐个复制，保证 verifier 能证明访问边界是安全的。
+// 复制一份固定大小的栈记录
 static __always_inline void copy_stack_snapshot(struct stack_snapshot *dst, const struct stack_snapshot *src)
 {
     int i;
@@ -54,9 +56,7 @@ static __always_inline void copy_stack_snapshot(struct stack_snapshot *dst, cons
         dst->ips[i] = src->ips[i];
 }
 
-// 采集当前上下文的用户栈或内核栈。
-// flags 传 BPF_F_USER_STACK 时采用户栈，传 0 时采内核栈；结果写入调用方提供的 stack_snapshot。
-// 返回地址数量由 bpf_get_stack() 的字节数换算而来，并限制在 MAX_STACK_DEPTH 内。
+// 采集当前上下文的用户栈或内核栈。flags 传 BPF_F_USER_STACK 时采用户栈，传 0 时采内核栈；写入 stack_snapshot
 static __always_inline void capture_stack(void *ctx, struct stack_snapshot *stack, unsigned long long flags)
 {
     int ret;
@@ -73,13 +73,10 @@ static __always_inline void capture_stack(void *ctx, struct stack_snapshot *stac
     stack->depth = depth;
 }
 
-// 判断一个 task 是否是用户指定的目标线程。
-// 先用 TID 查 target_tids，再用 task->start_time 校验线程身份，避免 TID 被复用后误采集新线程。
-// 第一次匹配时会把精确 start_time 写回 target_value，后续匹配必须完全一致。
-static __always_inline int match_target_task(struct task_struct *task, unsigned long long *start_time_out)
+// 判断一个 task 是否是用户指定的目标线程
+static __always_inline int match_target_task(struct task_struct *task)
 {
-    struct target_value *target;
-    unsigned long long start_time;
+    unsigned char *target;
     unsigned int tid;
 
     tid = BPF_CORE_READ(task, pid);
@@ -87,53 +84,11 @@ static __always_inline int match_target_task(struct task_struct *task, unsigned 
         return 0;
 
     target = bpf_map_lookup_elem(&target_tids, &tid);
-    if (!target)
-        return 0;
-
-    start_time = BPF_CORE_READ(task, start_time);
-    if (target->exact_start_time_ns != 0) {
-        if (target->exact_start_time_ns != start_time)
-            return 0;
-    } else {
-        if (start_time < target->start_time_min_ns ||
-            start_time > target->start_time_max_ns)
-            return 0;
-        target->exact_start_time_ns = start_time;
-    }
-
-    *start_time_out = start_time;
-    return 1;
+    return target != 0;
 }
 
-// 获取目标线程的 BPF 运行时记录。
-// thread_records 以 TID 为 key；如果记录里的 task_start_time_ns 与当前 task 不一致，
-// 说明同一个 TID 对应了新 task，需要重置 onCPU/offCPU 状态和已保存的阻塞点栈。
-static __always_inline struct thread_record *lookup_thread_record(unsigned int tid, unsigned long long start_time)
-{
-    struct thread_record *record;
-
-    record = bpf_map_lookup_elem(&thread_records, &tid);
-    if (!record)
-        return 0;
-
-    if (record->task_start_time_ns != start_time) {
-        record->task_start_time_ns = start_time;
-        record->flags = 0;
-        record->on_start_ns = 0;
-        record->oncpu_ns = 0;
-        record->switch_out_ns = 0;
-        record->wakeup_ns = 0;
-        clear_stack_snapshot(&record->offcpu_user_stack);
-        clear_stack_snapshot(&record->offcpu_kernel_stack);
-    }
-
-    return record;
-}
-
-// 在线程切出 CPU 时关闭当前 onCPU 区间。
-// 该函数计算本次运行时长，累加线程 CPU 总时间，并通过 ringbuf 发送 CPU 日志所需的数据。
-// 如果线程并不处于 onCPU 状态，或时间戳异常，则直接忽略这次调用。
-static __always_inline void close_oncpu_slice(unsigned int tid, unsigned long long start_time, struct thread_record *record,
+// 在线程切出 CPU 时关闭当前 onCPU 区间，计算本次运行时长，累加线程 CPU 总时间，通过 ringbuf 发送 CPU 日志所需的数据
+static __always_inline void close_oncpu_slice(unsigned int tid, struct thread_record *record,
                                               unsigned long long now, unsigned int cpu)
 {
     struct oncpu_slice_event *event;
@@ -160,11 +115,9 @@ static __always_inline void close_oncpu_slice(unsigned int tid, unsigned long lo
     bpf_ringbuf_submit(event, 0);
 }
 
-// 在线程切出 CPU 时打开一个 offCPU 区间。
-// 这里记录切出时间、清理上一次唤醒状态，并采集用户栈和内核栈作为 WAIT 阻塞点。
-// 栈先写入 per-CPU scratch map，再复制回 thread_record，避免在 BPF 栈上放大数组。
-static __always_inline void start_offcpu_interval(void *ctx, unsigned int tid, unsigned long long start_time,
-                                                  struct thread_record *record, unsigned long long now,
+// 在线程切出 CPU 时打开一个 offCPU 区间，记录切出时间、清理上一次唤醒状态，并采集用户栈和内核栈作为 WAIT 阻塞点
+// 栈先写入 per-CPU scratch map，再复制回 thread_record
+static __always_inline void start_offcpu_interval(void *ctx, struct thread_record *record, unsigned long long now,
                                                   unsigned int runnable_wait)
 {
     struct stack_snapshot *user_stack;
@@ -191,21 +144,12 @@ static __always_inline void start_offcpu_interval(void *ctx, unsigned int tid, u
     capture_stack(ctx, user_stack, BPF_F_USER_STACK);
     capture_stack(ctx, kernel_stack, 0);
 
-    record = lookup_thread_record(tid, start_time);
-    if (!record)
-        return;
-
-    if (record->switch_out_ns == now && record->task_start_time_ns == start_time) {
-        copy_stack_snapshot(&record->offcpu_user_stack, user_stack);
-        copy_stack_snapshot(&record->offcpu_kernel_stack, kernel_stack);
-    }
+    copy_stack_snapshot(&record->offcpu_user_stack, user_stack);
+    copy_stack_snapshot(&record->offcpu_kernel_stack, kernel_stack);
 }
 
-// 在线程再次切入 CPU 时关闭 offCPU 区间。
-// 该函数把切出时间、唤醒时间、runnable wait 标志和阻塞点栈发送给用户态，
-// 用户态再根据这些字段计算 offCPU、blocked、runqueue 并分类 WAIT 原因。
-static __always_inline void close_offcpu_interval(unsigned int tid, unsigned long long start_time,
-                                                  unsigned long long now)
+// 在线程切入 CPU 时关闭 offCPU 区间，该函数把切出时间、唤醒时间、runnable wait 标志和阻塞点栈发送给用户态
+static __always_inline void close_offcpu_interval(unsigned int tid, unsigned long long now)
 {
     struct offcpu_complete_event *event;
     struct thread_record *record;
@@ -215,17 +159,13 @@ static __always_inline void close_offcpu_interval(unsigned int tid, unsigned lon
     record = bpf_map_lookup_elem(&thread_records, &tid);
     if (!record)
         return;
-
-    if (record->switch_out_ns == 0 ||
-        record->task_start_time_ns != start_time)
+    if (record->switch_out_ns == 0)
         return;
-
     event = bpf_ringbuf_reserve(&events, sizeof(*event), 0);
     if (!event) {
         record->switch_out_ns = 0;
         return;
     }
-
     flags = record->flags;
     wakeup_ns = record->wakeup_ns;
     event->header.type = EVENT_OFFCPU_COMPLETE;
@@ -242,13 +182,12 @@ static __always_inline void close_offcpu_interval(unsigned int tid, unsigned lon
 }
 
 
+// 目标线程切出时关闭 onCPU 并打开 offCPU，目标线程切入时关闭 offCPU 并打开新的 onCPU
 SEC("tp_btf/sched_switch")
 int BPF_PROG(handle_sched_switch, bool preempt, struct task_struct *prev,
              struct task_struct *next, unsigned int prev_state)
 {
     struct thread_record *record;
-    unsigned long long prev_start_time = 0;
-    unsigned long long next_start_time = 0;
     unsigned int prev_tid;
     unsigned int next_tid;
     unsigned long long now;
@@ -258,8 +197,8 @@ int BPF_PROG(handle_sched_switch, bool preempt, struct task_struct *prev,
 
     prev_tid = BPF_CORE_READ(prev, pid);
     next_tid = BPF_CORE_READ(next, pid);
-    prev_match = match_target_task(prev, &prev_start_time);
-    next_match = match_target_task(next, &next_start_time);
+    prev_match = match_target_task(prev);
+    next_match = match_target_task(next);
     if (!prev_match && !next_match)
         return 0;
 
@@ -267,15 +206,14 @@ int BPF_PROG(handle_sched_switch, bool preempt, struct task_struct *prev,
     cpu = bpf_get_smp_processor_id();
 
     if (prev_match) {
-        record = lookup_thread_record(prev_tid, prev_start_time);
-        close_oncpu_slice(prev_tid, prev_start_time, record, now, cpu);
-        start_offcpu_interval(ctx, prev_tid, prev_start_time, record, now,
-                              preempt || prev_state == 0);
+        record = bpf_map_lookup_elem(&thread_records, &prev_tid);
+        close_oncpu_slice(prev_tid, record, now, cpu);
+        start_offcpu_interval(ctx, record, now, preempt || prev_state == 0);
     }
 
     if (next_match) {
-        record = lookup_thread_record(next_tid, next_start_time);
-        close_offcpu_interval(next_tid, next_start_time, now);
+        record = bpf_map_lookup_elem(&thread_records, &next_tid);
+        close_offcpu_interval(next_tid, now);
         if (record) {
             record->on_start_ns = now;
             record->flags |= THREAD_F_ONCPU;
@@ -286,16 +224,16 @@ int BPF_PROG(handle_sched_switch, bool preempt, struct task_struct *prev,
 }
 
 
+// sched_wakeup 记录目标线程从 blocked 变为 runnable 的时间
 SEC("tp_btf/sched_wakeup")
 int BPF_PROG(handle_sched_wakeup, struct task_struct *p)
 {
     struct thread_record *record;
     unsigned int tid;
-    unsigned long long start_time = 0;
     unsigned long long now;
 
     tid = BPF_CORE_READ(p, pid);
-    if (!match_target_task(p, &start_time))
+    if (!match_target_task(p))
         return 0;
 
     record = bpf_map_lookup_elem(&thread_records, &tid);
@@ -304,7 +242,6 @@ int BPF_PROG(handle_sched_wakeup, struct task_struct *p)
 
     now = bpf_ktime_get_ns();
     if (record->switch_out_ns != 0 &&
-        record->task_start_time_ns == start_time &&
         !(record->flags & THREAD_F_WAKEUP_SEEN)) {
         record->wakeup_ns = now;
         record->flags |= THREAD_F_WAKEUP_SEEN;
@@ -313,6 +250,7 @@ int BPF_PROG(handle_sched_wakeup, struct task_struct *p)
 }
 
 
+// perf event 负责 onCPU 栈采样
 SEC("perf_event")
 int sample_oncpu_stack(struct bpf_perf_event_data *ctx)
 {
@@ -320,15 +258,14 @@ int sample_oncpu_stack(struct bpf_perf_event_data *ctx)
     struct oncpu_sample_event *event;
     struct thread_record *record;
     unsigned int tid;
-    unsigned long long start_time = 0;
     unsigned long long now;
     unsigned long long cpu_time;
 
     tid = BPF_CORE_READ(task, pid);
-    if (!match_target_task(task, &start_time))
+    if (!match_target_task(task))
         return 0;
 
-    record = lookup_thread_record(tid, start_time);
+    record = bpf_map_lookup_elem(&thread_records, &tid);
     if (!record || !(record->flags & THREAD_F_ONCPU) || record->on_start_ns == 0)
         return 0;
 

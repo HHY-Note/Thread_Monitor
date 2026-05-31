@@ -28,6 +28,5 @@ expect_fail() {
 expect_fail invalid_text "invalid TID" abc
 expect_fail invalid_zero "invalid TID" 0
 expect_fail missing_tid "failed to read target tid" 999999999
-expect_fail duplicate_tid "duplicate TID" $$ $$
 
 echo "argument self-test passed"
