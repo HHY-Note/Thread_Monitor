@@ -92,8 +92,7 @@ static void load_kernel_symbols(void)
             continue;
 
         kernel_symbols[kernel_symbol_count].addr = addr;
-        snprintf(kernel_symbols[kernel_symbol_count].name,
-                 sizeof(kernel_symbols[kernel_symbol_count].name), "%s", name);
+        snprintf(kernel_symbols[kernel_symbol_count].name, sizeof(kernel_symbols[kernel_symbol_count].name), "%s", name);
         kernel_symbol_count++;
     }
     fclose(file);
@@ -124,8 +123,7 @@ static int add_user_symbol(unsigned long long addr, unsigned long long start,
     user_symbols[user_symbol_count].addr = addr;
     user_symbols[user_symbol_count].module_start = start;
     user_symbols[user_symbol_count].module_end = end;
-    snprintf(user_symbols[user_symbol_count].name,
-             sizeof(user_symbols[user_symbol_count].name), "%s", name);
+    snprintf(user_symbols[user_symbol_count].name, sizeof(user_symbols[user_symbol_count].name), "%s", name);
     user_symbol_count++;
     return 0;
 }
@@ -231,8 +229,7 @@ static void load_user_symbols_for_tid(int tid)
         char path[PATH_MAX];
 
         path[0] = '\0';
-        if (sscanf(line, "%llx-%llx %7s %llx %31s %llu %1023[^\n]",
-                   &start, &end, perms, &offset, dev, &inode, path) < 7)
+        if (sscanf(line, "%llx-%llx %7s %llx %31s %llu %1023[^\n]", &start, &end, perms, &offset, dev, &inode, path) < 7)
             continue;
         if (perms[2] != 'x' || path[0] != '/')
             continue;
@@ -333,12 +330,10 @@ static int resolve_stack(const struct stack_snapshot *snapshot, char frames[][MA
     for (i = 0; i < depth; i++) {
         if (kernel) {
             if (!resolve_kernel_symbol(snapshot->ips[i], frames[i], MAX_SYMBOL_LEN))
-                snprintf(frames[i], MAX_SYMBOL_LEN,
-                         snapshot->ips[i] ? "0x%llx" : "-", snapshot->ips[i]);
+                snprintf(frames[i], MAX_SYMBOL_LEN, snapshot->ips[i] ? "0x%llx" : "-", snapshot->ips[i]);
         } else {
             if (!resolve_user_symbol(snapshot->ips[i], frames[i], MAX_SYMBOL_LEN))
-                snprintf(frames[i], MAX_SYMBOL_LEN,
-                         snapshot->ips[i] ? "0x%llx" : "-", snapshot->ips[i]);
+                snprintf(frames[i], MAX_SYMBOL_LEN, snapshot->ips[i] ? "0x%llx" : "-", snapshot->ips[i]);
         }
     }
     return depth;
@@ -372,7 +367,6 @@ static void emit_call_edges(const struct oncpu_sample_event *event, const char *
                             const char *sample_user_stack, const char *sample_kernel_stack)
 {
     int i;
-
     if (depth <= 1)
         return;
 
@@ -453,8 +447,7 @@ static void format_stack_text(const struct stack_snapshot *snapshot, int kernel,
             continue;
         if (used >= (int)buf_len)
             return;
-        written = snprintf(buf + used, buf_len - (size_t)used, "%s%s",
-                           used > 0 ? ";" : "", frames[i]);
+        written = snprintf(buf + used, buf_len - (size_t)used, "%s%s", used > 0 ? ";" : "", frames[i]);
         if (written < 0)
             return;
         used += written;
@@ -529,16 +522,13 @@ static void handle_cpu_event(const struct oncpu_slice_event *event)
 {
     unsigned long long end_ns = event->header.timestamp_ns;
     unsigned long long duration_ns;
-
     if (end_ns <= event->start_ns)
         return;
 
     duration_ns = end_ns - event->start_ns;
 
-    fprintf(cpu_log_file,
-            "type=CPU tid=%d cpu=%u start=%llu end=%llu dur=%llu cpu_total=%llu\n",
-            event->header.tid, event->cpu, event->start_ns, end_ns,
-            duration_ns, event->cpu_total_ns);
+    fprintf(cpu_log_file, "type=CPU tid=%d cpu=%u start=%llu end=%llu dur=%llu cpu_total=%llu\n",
+            event->header.tid, event->cpu, event->start_ns, end_ns, duration_ns, event->cpu_total_ns);
     fflush(cpu_log_file);
 }
 
@@ -562,9 +552,7 @@ static void handle_wait_event(const struct offcpu_complete_event *event)
     if (event->flags & THREAD_F_RUNNABLE_WAIT) {
         blocked_ns = 0;
         runqueue_wait_ns = offcpu_ns;
-    } else if ((event->flags & THREAD_F_WAKEUP_SEEN) &&
-               event->wakeup_ns > event->switch_out_ns &&
-               switch_in_ns >= event->wakeup_ns) {
+    } else if ((event->flags & THREAD_F_WAKEUP_SEEN) && event->wakeup_ns > event->switch_out_ns && switch_in_ns >= event->wakeup_ns) {
         blocked_ns = event->wakeup_ns - event->switch_out_ns;
         runqueue_wait_ns = switch_in_ns - event->wakeup_ns;
     } else {
@@ -573,12 +561,9 @@ static void handle_wait_event(const struct offcpu_complete_event *event)
     }
     format_stack_text(&event->user_stack, 0, user_stack_text, sizeof(user_stack_text));
     format_stack_text(&event->kernel_stack, 1, kernel_stack_text, sizeof(kernel_stack_text));
-    wait_type = (event->flags & THREAD_F_RUNNABLE_WAIT) ? WAIT_SCHED :
-        classify_wait(user_stack_text, kernel_stack_text);
-    fprintf(wait_log_file,
-            "type=WAIT tid=%d out=%llu in=%llu offcpu=%llu blocked=%llu runq=%llu wait=%s user_stack=%s kernel_stack=%s\n",
-            event->header.tid, event->switch_out_ns, switch_in_ns, offcpu_ns,
-            blocked_ns, runqueue_wait_ns, wait_names[wait_type],
+    wait_type = (event->flags & THREAD_F_RUNNABLE_WAIT) ? WAIT_SCHED : classify_wait(user_stack_text, kernel_stack_text);
+    fprintf(wait_log_file, "type=WAIT tid=%d out=%llu in=%llu offcpu=%llu blocked=%llu runq=%llu wait=%s user_stack=%s kernel_stack=%s\n",
+            event->header.tid, event->switch_out_ns, switch_in_ns, offcpu_ns, blocked_ns, runqueue_wait_ns, wait_names[wait_type],
             user_stack_text, kernel_stack_text);
     fflush(wait_log_file);
 }
@@ -634,21 +619,18 @@ static int attach_samplers(struct thread_cpu_monitor_bpf *skel)
         fd = syscall(__NR_perf_event_open, &attr, target_tid_list[i],
                      -1, -1, PERF_FLAG_FD_CLOEXEC);
         if (fd < 0) {
-            fprintf(stderr, "failed to open per-thread task-clock sampler for tid %d: %s\n",
-                    target_tid_list[i], strerror(errno));
+            fprintf(stderr, "failed to open per-thread task-clock sampler for tid %d: %s\n", target_tid_list[i], strerror(errno));
             return -1;
         }
 
         link = bpf_program__attach_perf_event(skel->progs.sample_oncpu_stack, fd);
         if (libbpf_get_error(link)) {
-            fprintf(stderr, "failed to attach onCPU sampler for tid %d\n",
-                    target_tid_list[i]);
+            fprintf(stderr, "failed to attach onCPU sampler for tid %d\n", target_tid_list[i]);
             return -1;
         }
 
         if (ioctl(fd, PERF_EVENT_IOC_ENABLE, 0) < 0) {
-            fprintf(stderr, "failed to enable sampler for tid %d: %s\n",
-                    target_tid_list[i], strerror(errno));
+            fprintf(stderr, "failed to enable sampler for tid %d: %s\n", target_tid_list[i], strerror(errno));
             return -1;
         }
     }
@@ -665,16 +647,12 @@ static int configure_targets(struct thread_cpu_monitor_bpf *skel)
         unsigned int key = (unsigned int)target_tid_list[i];
         unsigned char target = 1;
 
-        if (bpf_map_update_elem(bpf_map__fd(skel->maps.target_tids), &key,
-                                &target, BPF_ANY) != 0) {
-            fprintf(stderr, "failed to add target tid %d: %s\n",
-                    target_tid_list[i], strerror(errno));
+        if (bpf_map_update_elem(bpf_map__fd(skel->maps.target_tids), &key, &target, BPF_ANY) != 0) {
+            fprintf(stderr, "failed to add target tid %d: %s\n", target_tid_list[i], strerror(errno));
             return -1;
         }
-        if (bpf_map_update_elem(bpf_map__fd(skel->maps.thread_records), &key,
-                                &record, BPF_ANY) != 0) {
-            fprintf(stderr, "failed to init target state for tid %d: %s\n",
-                    target_tid_list[i], strerror(errno));
+        if (bpf_map_update_elem(bpf_map__fd(skel->maps.thread_records), &key, &record, BPF_ANY) != 0) {
+            fprintf(stderr, "failed to init target state for tid %d: %s\n", target_tid_list[i], strerror(errno));
             return -1;
         }
     }
@@ -717,8 +695,7 @@ int main(int argc, char **argv)
 
         snprintf(path, sizeof(path), "/proc/%d", target_tid_list[i]);
         if (access(path, F_OK) != 0) {
-            fprintf(stderr, "failed to read target tid %d: %s\n",
-                    target_tid_list[i], strerror(errno));
+            fprintf(stderr, "failed to read target tid %d: %s\n", target_tid_list[i], strerror(errno));
             return 1;
         }
     }
