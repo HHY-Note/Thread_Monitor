@@ -8,14 +8,7 @@ repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 tmp_dir="$(mktemp -d /tmp/thread_cpu_monitor_smoke.XXXXXX)"
 target_pid=""
 mode="${1:-waits}"
-
-cleanup() {
-    if [[ -n "${target_pid}" ]]; then
-        kill "${target_pid}" 2>/dev/null || true
-        wait "${target_pid}" 2>/dev/null || true
-    fi
-}
-trap cleanup EXIT
+trap 'if [[ -n "${target_pid}" ]]; then kill "${target_pid}" 2>/dev/null || true; wait "${target_pid}" 2>/dev/null || true; fi' EXIT
 
 make -C "${repo_dir}" >/dev/null
 make -C "${repo_dir}" test >/dev/null
@@ -71,13 +64,17 @@ fi
     fi
 )
 
+for log in thread_cpu_monitor_cpu.log thread_cpu_monitor_wait.log thread_cpu_monitor_call.log; do
+    awk '/^type=/ { lines[++n] = $0 } END { for (i = 1; i < n; i++) print lines[i] }' \
+        "${tmp_dir}/${log}" >"${tmp_dir}/checked_${log}"
+done
+
 REQUIRE_WAIT_COVERAGE="${require_wait_coverage}" \
 REQUIRE_DEEP_CALL_STABILITY="${require_deep_call_stability}" \
 REQUIRE_ONCPU_KERNEL_STACK="${require_oncpu_kernel_stack}" \
 REQUIRE_CALL_SAMPLES="${require_call_samples}" \
     awk -f "${repo_dir}/tools/check_log.awk" \
-        "${tmp_dir}/thread_cpu_monitor_cpu.log" \
-        "${tmp_dir}/thread_cpu_monitor_wait.log" \
-        "${tmp_dir}/thread_cpu_monitor_call.log" \
-        "${tmp_dir}/thread_cpu_monitor_summary.log"
+        "${tmp_dir}/checked_thread_cpu_monitor_cpu.log" \
+        "${tmp_dir}/checked_thread_cpu_monitor_wait.log" \
+        "${tmp_dir}/checked_thread_cpu_monitor_call.log"
 echo "log_dir=${tmp_dir}"

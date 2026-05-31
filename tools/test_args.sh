@@ -6,12 +6,9 @@ set -euo pipefail
 repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 app="${repo_dir}/.output/thread_cpu_monitor"
 tmp_dir="$(mktemp -d /tmp/thread_cpu_monitor_args.XXXXXX)"
+trap 'rm -rf "${tmp_dir}"' EXIT
 
-cleanup() {
-    rm -rf "${tmp_dir}"
-}
-trap cleanup EXIT
-
+# 执行一个预期失败的命令，并确认 stderr 中包含指定错误信息。
 expect_fail() {
     local name="$1"
     local pattern="$2"

@@ -13,13 +13,15 @@ static volatile uint64_t sink;
 static pthread_mutex_t test_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int pipe_fds[2];
 
-/* 返回当前内核线程 ID，便于采集器精确指定目标线程。 */
+// 获取当前线程的内核 TID。
+// 监控程序按 TID 精确指定目标线程，所以测试程序启动后会把这个值打印出来。
 static long current_tid(void)
 {
     return syscall(SYS_gettid);
 }
 
-/* 生成稳定的用户态 onCPU 调用栈，供 CALL 统计验证。 */
+// 执行一段纯用户态计算来稳定消耗 CPU。
+// volatile 全局变量 sink 会保存结果，防止编译器把这段计算优化掉。
 static void burn_cpu(unsigned int rounds, uint64_t seed)
 {
     uint64_t value = seed;
@@ -33,7 +35,8 @@ static void burn_cpu(unsigned int rounds, uint64_t seed)
     sink += value;
 }
 
-/* 产生明确的 SCHED 等待栈。 */
+// 产生明确的 SCHED 等待栈。
+// nanosleep 会让目标线程主动睡眠，监控器应把这类 WAIT 归入调度/睡眠等待。
 static void do_sched_wait(void)
 {
     struct timespec ts = {
@@ -44,14 +47,16 @@ static void do_sched_wait(void)
     nanosleep(&ts, NULL);
 }
 
-/* 产生明确的 LOCK 等待栈。 */
+// 产生明确的 LOCK 等待栈。
+// 另一个线程会周期性持有互斥锁，使这里阻塞在 pthread_mutex_lock。
 static void do_lock_wait(void)
 {
     pthread_mutex_lock(&test_mutex);
     pthread_mutex_unlock(&test_mutex);
 }
 
-/* 产生明确的 IO 等待栈。 */
+// 产生明确的 IO 等待栈。
+// 当管道暂时没有数据时，read 会阻塞，监控器应把这类 WAIT 归入 IO。
 static void do_io_wait(void)
 {
     char byte;
@@ -61,7 +66,8 @@ static void do_io_wait(void)
         ;
 }
 
-/* 周期性持有互斥锁，让主线程阻塞在 pthread_mutex_lock。 */
+// 后台线程：周期性持有互斥锁。
+// 它为主线程制造可重复的 pthread_mutex_lock 阻塞场景。
 static void *mutex_owner(void *arg)
 {
     (void)arg;
@@ -75,7 +81,8 @@ static void *mutex_owner(void *arg)
     return NULL;
 }
 
-/* 周期性写管道，让主线程阻塞在 read。 */
+// 后台线程：周期性向管道写入一个字节。
+// 它让主线程的 read 阻塞一段时间后又能继续循环，形成稳定的 IO WAIT 样本。
 static void *pipe_writer(void *arg)
 {
     const char byte = 'x';
@@ -89,7 +96,8 @@ static void *pipe_writer(void *arg)
     return NULL;
 }
 
-/* 主线程交替制造 CPU、SCHED、LOCK、IO 四类观测场景。 */
+// WAIT 综合测试程序入口。
+// 它创建辅助线程后，主线程循环制造 CPU、SCHED、LOCK、IO 四类观测场景。
 int main(void)
 {
     pthread_t owner;
