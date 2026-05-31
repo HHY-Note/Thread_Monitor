@@ -54,18 +54,23 @@ function fail(kind, line, detail) {
             fail("bad_wait_type", NR, $0);
     } else if (type == "CALL") {
         call_symbol = val("callee");
+        source = val("source");
         if ($0 !~ /(^| )user_stack=/ || $0 !~ /(^| )kernel_stack=/)
             fail("missing_call_stack_fields", NR, $0);
         if ($0 !~ /(^| )ts=/ || $0 !~ /(^| )cpu_at=/)
             fail("missing_call_time_fields", NR, $0);
         if (val("caller") == "" || call_symbol == "")
             fail("missing_call_edge", NR, $0);
-        if (ENVIRON["REQUIRE_DEEP_CALL_STABILITY"] == "1" &&
-            call_symbol == "busy_leaf")
-            deep_busy_leaf_complete++;
-        if (ENVIRON["REQUIRE_ONCPU_KERNEL_STACK"] == "1" &&
-            val("kernel_stack") != "")
-            oncpu_kernel_stack_seen++;
+        if (source != "USER" && source != "KERNEL")
+            fail("bad_call_source", NR, $0);
+        if (source == "USER")
+            user_call_count++;
+        if (source == "KERNEL")
+            kernel_call_count++;
+        if (source == "USER" && call_symbol == "deep_busy_leaf")
+            deep_busy_leaf_seen++;
+        if (source == "KERNEL" && val("kernel_stack") != "")
+            kernel_stack_seen++;
         call_sample_count++;
     }
 }
@@ -79,12 +84,18 @@ END {
         if (wait_count["SCHED"] == 0)
             fail("missing_sched_wait", 0, "");
     }
-    if (ENVIRON["REQUIRE_DEEP_CALL_STABILITY"] == "1" && deep_busy_leaf_complete == 0)
-        fail("missing_deep_realtime_call", 0, "");
-    if (ENVIRON["REQUIRE_ONCPU_KERNEL_STACK"] == "1" && oncpu_kernel_stack_seen == 0)
-        fail("missing_oncpu_kernel_stack", 0, "");
-    if (ENVIRON["REQUIRE_CALL_SAMPLES"] == "1" && call_sample_count == 0)
-        fail("missing_realtime_call_samples", 0, "");
+    if (ENVIRON["REQUIRE_CALL_COVERAGE"] == "1") {
+        if (call_sample_count == 0)
+            fail("missing_realtime_call_samples", 0, "");
+        if (user_call_count == 0)
+            fail("missing_user_call", 0, "");
+        if (kernel_call_count == 0)
+            fail("missing_kernel_call", 0, "");
+        if (deep_busy_leaf_seen == 0)
+            fail("missing_deep_user_call", 0, "");
+        if (kernel_stack_seen == 0)
+            fail("missing_kernel_stack_call", 0, "");
+    }
 
     print "CPU", type_count["CPU"], "WAIT", type_count["WAIT"], \
           "CALL", type_count["CALL"];

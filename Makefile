@@ -1,5 +1,5 @@
 # 构建输出目录。生成的 BPF 对象、skeleton 和最终程序都放在这里。
-OUTPUT := .output
+OUTPUT := output
 
 # 可通过环境变量覆盖工具链，例如 make CLANG=clang-18。
 CLANG ?= clang
@@ -27,9 +27,6 @@ endif
 
 APP := $(OUTPUT)/thread_cpu_monitor
 TEST_APP := $(OUTPUT)/test
-TEST_WAITS_APP := $(OUTPUT)/test_waits
-TEST_DEEP_STACK_APP := $(OUTPUT)/test_deep_stack
-TEST_KERNEL_CPU_APP := $(OUTPUT)/test_kernel_cpu
 BPF_OBJ := $(OUTPUT)/thread_cpu_monitor.bpf.o
 SKEL := $(OUTPUT)/thread_cpu_monitor.skel.h
 VMLINUX := $(OUTPUT)/vmlinux.h
@@ -38,7 +35,7 @@ VMLINUX := $(OUTPUT)/vmlinux.h
 
 all: $(APP)
 
-test: $(TEST_APP) $(TEST_WAITS_APP) $(TEST_DEEP_STACK_APP) $(TEST_KERNEL_CPU_APP) check-log check-args
+test: $(TEST_APP) check-log check-args
 
 check-log:
 	tools/test_check_log.sh
@@ -71,16 +68,7 @@ $(APP): $(OUTPUT)/thread_cpu_monitor.o
 	$(CC) $(CFLAGS) $^ $(LDLIBS) -o $@
 
 $(TEST_APP): test.c | $(OUTPUT)
-	$(CC) -g -O0 -fno-omit-frame-pointer -fno-inline -Wall $< -o $@
-
-$(TEST_WAITS_APP): test_waits.c | $(OUTPUT)
 	$(CC) -g -O0 -fno-omit-frame-pointer -fno-inline -Wall $< -pthread -o $@
-
-$(TEST_DEEP_STACK_APP): test_deep_stack.c | $(OUTPUT)
-	$(CC) -g -O0 -fno-omit-frame-pointer -fno-inline -Wall $< -o $@
-
-$(TEST_KERNEL_CPU_APP): test_kernel_cpu.c | $(OUTPUT)
-	$(CC) -g -O0 -fno-omit-frame-pointer -fno-inline -Wall $< -o $@
 
 clean:
 	rm -rf $(OUTPUT)

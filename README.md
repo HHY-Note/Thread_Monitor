@@ -51,12 +51,4 @@ thread_cpu_monitor_call.log
 thread_cpu_monitor_wait.log
 ```
 
-示例：
-
-```text
-type=CPU tid=123 cpu=4 start=100000 end=120000 dur=20000 cpu_total=900000
-type=CALL tid=123 ts=150000 caller=main callee=foo depth=2 cpu_at=950000 user_stack=foo;main;__libc_start_main kernel_stack=
-type=WAIT tid=123 out=120000 in=180000 offcpu=60000 blocked=40000 runq=20000 wait=LOCK user_stack=pthread_mutex_lock;foo;main kernel_stack=futex_wait;do_futex;sys_futex
-```
-
 `WAIT` 的栈是在线程切出 CPU 时采集的阻塞点栈。`CALL` 会分别输出用户栈和内核栈中的相邻 caller/callee。

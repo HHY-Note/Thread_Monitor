@@ -58,7 +58,7 @@ static size_t user_symbol_cap;
 static void format_stack_text(const struct stack_snapshot *snapshot, int kernel, char *buf, size_t buf_len);
 static int should_skip_kernel_frame(const char *symbol);
 
-// 用于 qsort 按地址排序
+// qsort 需要
 static int compare_symbol_addr(const void *a, const void *b)
 {
     unsigned long long left;
@@ -68,7 +68,7 @@ static int compare_symbol_addr(const void *a, const void *b)
     return (left > right) - (left < right);
 }
 
-// 加载 /proc/kallsyms 中可用的内核符号，并按地址排序
+// 加载 /proc/kallsyms 中的内核符号，并按地址排序
 static void load_kernel_symbols(void)
 {
     FILE *file;
@@ -96,14 +96,12 @@ static void load_kernel_symbols(void)
         kernel_symbol_count++;
     }
     fclose(file);
-
     qsort(kernel_symbols, kernel_symbol_count, sizeof(*kernel_symbols), compare_symbol_addr);
 }
 
 // 保存一个用户态 ELF 函数符号的运行时地址和所属映射范围
 // 符号数组按需扩容，后续会统一排序并通过地址二分查找
-static int add_user_symbol(unsigned long long addr, unsigned long long start,
-                           unsigned long long end, const char *name)
+static int add_user_symbol(unsigned long long addr, unsigned long long start, unsigned long long end, const char *name)
 {
     struct user_symbol *new_symbols;
     size_t new_cap;
@@ -179,13 +177,11 @@ static void load_elf_symbols(const char *path, unsigned long long start, unsigne
     fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0)
         return;
-
     elf = elf_begin(fd, ELF_C_READ, NULL);
     if (!elf) {
         close(fd);
         return;
     }
-
     if (!gelf_getehdr(elf, &ehdr)) {
         elf_end(elf);
         close(fd);
@@ -201,7 +197,6 @@ static void load_elf_symbols(const char *path, unsigned long long start, unsigne
             continue;
         load_symbols_from_section(elf, &ehdr, section, &shdr, load_bias, start, end);
     }
-
     elf_end(elf);
     close(fd);
 }
@@ -360,16 +355,14 @@ static int build_call_frames(const struct stack_snapshot *snapshot, int kernel, 
     return out_depth;
 }
 
-// 输出一组调用帧对应的 CALL 日志。
+// 输出一组调用帧对应的 CALL 日志
 // source 用来标识这条 CALL 是从用户栈还是从内核栈构造出来的。
 static void emit_call_edges(const struct oncpu_sample_event *event, const char *source,
-                            char frames[][MAX_SYMBOL_LEN], int depth,
-                            const char *sample_user_stack, const char *sample_kernel_stack)
+                            char frames[][MAX_SYMBOL_LEN], int depth, const char *sample_user_stack, const char *sample_kernel_stack)
 {
     int i;
     if (depth <= 1)
         return;
-
     for (i = 1; i < depth; i++) {
         fprintf(call_log_file,
                 "type=CALL source=%s tid=%d ts=%llu caller=%s callee=%s depth=%d cpu_at=%llu user_stack=%s kernel_stack=%s\n",

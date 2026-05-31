@@ -28,5 +28,6 @@ expect_fail() {
 expect_fail invalid_text "invalid TID" abc
 expect_fail invalid_zero "invalid TID" 0
 expect_fail missing_tid "failed to read target tid" 999999999
+expect_fail too_many_tids "too many TIDs" $(seq 1 1025)
 
 echo "argument self-test passed"
