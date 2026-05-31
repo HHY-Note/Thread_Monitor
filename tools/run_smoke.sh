@@ -12,7 +12,7 @@ trap 'if [[ -n "${target_pid}" ]]; then kill "${target_pid}" 2>/dev/null || true
 make -C "${repo_dir}" >/dev/null
 make -C "${repo_dir}" test >/dev/null
 
-"${repo_dir}/.output/test" >"${tmp_dir}/target.out" 2>"${tmp_dir}/target.err" &
+"${repo_dir}/output/test" >"${tmp_dir}/target.out" 2>"${tmp_dir}/target.err" &
 target_pid=$!
 sleep 1
 
@@ -26,7 +26,7 @@ fi
 
 (
     cd "${tmp_dir}"
-    timeout 6s "${repo_dir}/.output/thread_cpu_monitor" "${target_tid}" \
+    timeout 6s "${repo_dir}/output/thread_cpu_monitor" "${target_tid}" \
         >"${tmp_dir}/monitor.out" 2>"${tmp_dir}/monitor.err" || status=$?
     if [[ "${status:-0}" != "0" && "${status:-0}" != "124" ]]; then
         cat "${tmp_dir}/monitor.out" >&2 || true

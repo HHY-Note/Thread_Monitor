@@ -47,8 +47,16 @@ struct user_symbol {
     char name[MAX_SYMBOL_LEN];                // ELF 符号名
 };
 
+struct call_stack_state {
+    int valid;                                // 是否已经保存上一份栈
+    int depth;                                // 上一份栈的有效帧数
+    unsigned long long enter_cpu_ns[MAX_STACK_DEPTH]; // 每一层函数进入时的线程累计 CPU 时间
+    char frames[MAX_STACK_DEPTH][MAX_SYMBOL_LEN];     // 上一份栈，方向为 caller 到 callee
+};
+
 static int *target_tid_list;
 static size_t target_tid_count;
+static struct call_stack_state (*call_states)[2];
 static struct kernel_symbol *kernel_symbols;
 static size_t kernel_symbol_count;
 static struct user_symbol *user_symbols;
@@ -303,7 +311,6 @@ static int resolve_kernel_symbol(unsigned long long ip, char *buf, size_t buf_le
             right = mid;
         }
     }
-
     if (best == SIZE_MAX)
         return 0;
 
@@ -334,8 +341,8 @@ static int resolve_stack(const struct stack_snapshot *snapshot, char frames[][MA
     return depth;
 }
 
-// 构造某一类栈的 CALL 调用链。
-// 调用链按 caller 到 callee 的方向输出；内核栈还会过滤掉采集框架和调度框架自身的帧。
+// 构造某一类栈的 CALL 调用链
+// 调用链按 caller 到 callee 的方向输出；内核栈还会过滤掉采集框架和调度框架自身的帧
 static int build_call_frames(const struct stack_snapshot *snapshot, int kernel, char frames[][MAX_SYMBOL_LEN])
 {
     char raw_frames[MAX_STACK_DEPTH][MAX_SYMBOL_LEN];
@@ -355,40 +362,84 @@ static int build_call_frames(const struct stack_snapshot *snapshot, int kernel, 
     return out_depth;
 }
 
-// 输出一组调用帧对应的 CALL 日志
-// source 用来标识这条 CALL 是从用户栈还是从内核栈构造出来的。
-static void emit_call_edges(const struct oncpu_sample_event *event, const char *source,
-                            char frames[][MAX_SYMBOL_LEN], int depth, const char *sample_user_stack, const char *sample_kernel_stack)
+// 用当前栈和上一份栈比较；只有旧栈中的函数退出时才输出 CALL 日志，并给出该层函数的累计 CPU 持续时间
+static void update_call_state(struct call_stack_state *state, const struct oncpu_sample_event *event,
+                              const char *source, char frames[][MAX_SYMBOL_LEN], int depth)
 {
+    unsigned long long cpu_now = event->sample_thread_cpu_ns;
+    int common = 0;
+    int printed = 0;
     int i;
-    if (depth <= 1)
+
+    if (!state->valid) {
+        if (depth <= 0)
+            return;
+        state->valid = 1;
+        state->depth = depth;
+        for (i = 0; i < depth; i++) {
+            state->enter_cpu_ns[i] = cpu_now;
+            snprintf(state->frames[i], MAX_SYMBOL_LEN, "%s", frames[i]);
+        }
         return;
-    for (i = 1; i < depth; i++) {
-        fprintf(call_log_file,
-                "type=CALL source=%s tid=%d ts=%llu caller=%s callee=%s depth=%d cpu_at=%llu user_stack=%s kernel_stack=%s\n",
-                source, event->header.tid, event->header.timestamp_ns, frames[i - 1], frames[i],
-                i, event->sample_thread_cpu_ns, sample_user_stack, sample_kernel_stack);
     }
+
+    while (common < state->depth && common < depth && strcmp(state->frames[common], frames[common]) == 0)
+        common++;
+
+    for (i = state->depth - 1; i >= common; i--) {
+        unsigned long long duration = cpu_now > state->enter_cpu_ns[i] ? cpu_now - state->enter_cpu_ns[i] : 0;
+        int j;
+
+        fprintf(call_log_file, "type=CALL source=%s tid=%d ts=%llu depth=%d func=%s cpu_dur=%llu stack=",
+                source, event->header.tid, event->header.timestamp_ns, i + 1, state->frames[i], duration);
+        for (j = 0; j <= i; j++)
+            fprintf(call_log_file, "%s%s", j ? ";" : "", state->frames[j]);
+        fputc('\n', call_log_file);
+        printed = 1;
+    }
+
+    if (depth <= 0) {
+        state->valid = 0;
+        state->depth = 0;
+        if (printed)
+            fflush(call_log_file);
+        return;
+    }
+
+    for (i = 0; i < depth; i++) {
+        if (i >= common)
+            state->enter_cpu_ns[i] = cpu_now;
+        snprintf(state->frames[i], MAX_SYMBOL_LEN, "%s", frames[i]);
+    }
+    state->depth = depth;
+    if (printed)
+        fflush(call_log_file);
 }
 
 // 处理一条 onCPU 调用栈采样事件
-// 每个样本会解析完整栈文本，并把相邻栈帧输出成 caller/callee 关系，形成实时 CALL 日志
+// 用户栈和内核栈分别维护状态，只有某一层函数从栈上消失时才打印该函数的持续 CPU 时间。
 static void handle_sample_event(const struct oncpu_sample_event *event)
 {
     char user_frames[MAX_STACK_DEPTH][MAX_SYMBOL_LEN];
     char kernel_frames[MAX_STACK_DEPTH][MAX_SYMBOL_LEN];
-    char sample_user_stack[MAX_STACK_TEXT_LEN];
-    char sample_kernel_stack[MAX_STACK_TEXT_LEN];
+    struct call_stack_state *states = NULL;
     int user_depth;
     int kernel_depth;
+    size_t i;
 
-    format_stack_text(&event->user_stack, 0, sample_user_stack, sizeof(sample_user_stack));
-    format_stack_text(&event->kernel_stack, 1, sample_kernel_stack, sizeof(sample_kernel_stack));
+    for (i = 0; i < target_tid_count; i++) {
+        if (target_tid_list[i] == (int)event->header.tid) {
+            states = call_states[i];
+            break;
+        }
+    }
+    if (!states)
+        return;
+
     user_depth = build_call_frames(&event->user_stack, 0, user_frames);
     kernel_depth = build_call_frames(&event->kernel_stack, 1, kernel_frames);
-    emit_call_edges(event, "USER", user_frames, user_depth, sample_user_stack, sample_kernel_stack);
-    emit_call_edges(event, "KERNEL", kernel_frames, kernel_depth, sample_user_stack, sample_kernel_stack);
-    fflush(call_log_file);
+    update_call_state(&states[0], event, "USER", user_frames, user_depth);
+    update_call_state(&states[1], event, "KERNEL", kernel_frames, kernel_depth);
 }
 
 // 判断一个内核符号是否属于采集框架或调度框架自身
@@ -590,7 +641,6 @@ static int handle_bpf_event(void *ctx, void *data, size_t data_sz)
     default:
         break;
     }
-
     return 0;
 }
 
@@ -671,6 +721,9 @@ int main(int argc, char **argv)
 
     target_tid_list = calloc(target_tid_count, sizeof(*target_tid_list));
     if (!target_tid_list)
+        return 1;
+    call_states = calloc(target_tid_count, sizeof(*call_states));
+    if (!call_states)
         return 1;
 
     for (i = 0; i < target_tid_count; i++) {

@@ -9,14 +9,14 @@ tmp_dir="$(mktemp -d /tmp/thread_cpu_monitor_check.XXXXXX)"
 cat >"${tmp_dir}/ok.log" <<'LOG'
 type=WAIT tid=1 out=10 in=20 offcpu=10 blocked=8 runq=2 wait=SCHED user_stack=clock_nanosleep;main kernel_stack=hrtimer_nanosleep
 type=CPU tid=1 cpu=0 start=20 end=30 dur=10 cpu_total=10
-type=CALL source=USER tid=1 ts=30 caller=main callee=work depth=2 cpu_at=30 user_stack=work;main kernel_stack=
-type=CALL source=KERNEL tid=1 ts=31 caller=entry callee=sys_read depth=2 cpu_at=31 user_stack=work;main kernel_stack=sys_read;entry
+type=CALL source=USER tid=1 ts=30 depth=2 func=work cpu_dur=10 stack=main;work
+type=CALL source=KERNEL tid=1 ts=31 depth=2 func=sys_read cpu_dur=11 stack=entry;sys_read
 LOG
 
 cat >"${tmp_dir}/bad.log" <<'LOG'
 type=WAIT tid=1 out=10 in=20 offcpu=10 blocked=8 runq=2 wait=LOCK
 type=CPU tid=1 cpu=0 start=20 end=30 dur=10 cpu_total=10
-type=CALL tid=1 ts=30 caller=main depth=2 cpu_at=30 user_stack=work;main kernel_stack=futex_wait
+type=CALL tid=1 ts=30 depth=2 cpu_dur=10 stack=main;work
 LOG
 
 cat >"${tmp_dir}/coverage.log" <<'LOG'
@@ -24,8 +24,8 @@ type=WAIT tid=1 out=10 in=20 offcpu=10 blocked=8 runq=2 wait=LOCK user_stack=pth
 type=WAIT tid=1 out=20 in=40 offcpu=20 blocked=19 runq=1 wait=IO user_stack=__read;main kernel_stack=pipe_read
 type=WAIT tid=1 out=40 in=70 offcpu=30 blocked=27 runq=3 wait=SCHED user_stack=clock_nanosleep;main kernel_stack=hrtimer_nanosleep
 type=CPU tid=1 cpu=0 start=70 end=80 dur=10 cpu_total=10
-type=CALL source=USER tid=1 ts=80 caller=deep_level_4 callee=deep_busy_leaf depth=2 cpu_at=80 user_stack=deep_busy_leaf;deep_level_4 kernel_stack=
-type=CALL source=KERNEL tid=1 ts=81 caller=entry_SYSCALL_64 callee=ksys_read depth=2 cpu_at=81 user_stack=kernel_wrapper_1;main kernel_stack=ksys_read;entry_SYSCALL_64
+type=CALL source=USER tid=1 ts=80 depth=5 func=deep_busy_leaf cpu_dur=10 stack=main;deep_level_1;deep_level_2;deep_level_3;deep_busy_leaf
+type=CALL source=KERNEL tid=1 ts=81 depth=2 func=ksys_read cpu_dur=11 stack=entry_SYSCALL_64;ksys_read
 LOG
 
 awk -f "${repo_dir}/tools/check_log.awk" "${tmp_dir}/ok.log" >/dev/null

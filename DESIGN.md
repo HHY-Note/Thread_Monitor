@@ -5,7 +5,7 @@
 Thread CPU Monitor 用来长期实时监测指定 Linux 线程的运行情况。当前项目只保留最核心的实时能力：
 
 - `CPU`：记录目标线程每一段已经完成的 onCPU 时间片。
-- `CALL`：在线程 onCPU 时周期性采样用户栈和内核栈，并分别输出相邻 caller/callee 调用关系。
+- `CALL`：在线程 onCPU 时周期性采样用户栈和内核栈，只在栈帧退出时输出该函数的 CPU 持续时间。
 - `WAIT`：记录目标线程每一段已经完成的 offCPU 等待，拆分 blocked/runqueue 时间，并按阻塞点栈分类等待原因。
 
 当前实现不生成退出汇总，不维护采集完整性统计，不处理 TID 复用保护。设计假设是：用户传入的目标线程在监测期间持续存在，监测程序像后台观察器一样长期运行，只输出实时事件。
@@ -327,27 +327,47 @@ type=CPU tid=<tid> cpu=<cpu> start=<start_ns> end=<end_ns> dur=<duration> cpu_to
 
 ## 8. CALL 日志实现
 
-用户态收到 `oncpu_sample_event` 后会同时处理用户栈和内核栈。
+用户态收到 `oncpu_sample_event` 后会同时处理用户栈和内核栈。BPF 不比较历史栈，历史状态只放在用户态。
+
+每个目标线程在用户态保存两份 `call_stack_state`：
+
+```text
+USER   = 用户栈状态
+KERNEL = 内核栈状态
+```
+
+每份状态只保存必要信息：
+
+```text
+valid          = 是否已经有上一份栈
+depth          = 上一份栈深度
+frames[]       = 上一份栈，方向为 caller -> callee
+enter_cpu_ns[] = 每一层函数第一次出现在栈上时的线程累计 CPU 时间
+```
 
 处理步骤：
 
-1. `format_stack_text()` 把用户栈和内核栈解析成分号分隔文本，写入日志字段。
-2. `build_call_frames()` 把单个栈转换成 caller 到 callee 的方向。
-3. 对用户栈输出 `source=USER`。
-4. 对内核栈输出 `source=KERNEL`。
-5. 每两个相邻帧输出一条 CALL 边。
+1. `build_call_frames()` 把单个栈转换成 caller 到 callee 的方向。
+2. 用户栈调用 `update_call_state(..., "USER", ...)`。
+3. 内核栈调用 `update_call_state(..., "KERNEL", ...)`。
+4. `update_call_state()` 比较上一份栈和当前栈的相同前缀。
+5. 上一份栈中不再出现在当前栈里的帧视为退出。
+6. 对每个退出帧输出一条 CALL 日志。
+7. 当前栈中新出现的帧记录当前 `sample_thread_cpu_ns` 作为进入时间。
 
 CALL 日志格式：
 
 ```text
-type=CALL source=<USER|KERNEL> tid=<tid> ts=<timestamp> caller=<caller> callee=<callee> depth=<depth> cpu_at=<cpu_time> user_stack=<stack> kernel_stack=<stack>
+type=CALL source=<USER|KERNEL> tid=<tid> ts=<timestamp> depth=<depth> func=<function> cpu_dur=<duration> stack=<caller;...;function>
 ```
 
-为什么要输出两类 source：
+- `source`：区分用户栈和内核栈。
+- `depth`：退出函数在调用栈中的层级，1 表示最外层 caller。
+- `func`：本次从栈上消失的函数。
+- `cpu_dur`：该函数从进入到退出期间消耗的线程累计 CPU 时间。
+- `stack`：该函数退出前所属的调用链。
 
-- 用户栈体现应用层调用关系。
-- 内核栈体现线程处于系统调用或内核执行路径时的调用关系。
-- 两者都输出后，即使用户栈不变、内核栈变化，也能在 `source=KERNEL` 的 CALL 记录中体现。
+这个实现只在栈帧退出时输出，因此相同栈连续采样不会重复刷日志。持续时间来自线程累计 CPU 时间，不包含 offCPU 等待时间。用户栈和内核栈独立比较，因此用户栈不变但内核栈变化时，仍然会产生 `source=KERNEL` 的 CALL 记录。
 
 内核栈会过滤掉采集框架和调度框架自身的噪声帧，例如 BPF trace、tracepoint、`schedule`、`context_switch` 等。
 

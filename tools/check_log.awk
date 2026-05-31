@@ -53,23 +53,25 @@ function fail(kind, line, detail) {
             wait_type != "SCHED" && wait_type != "UNKNOWN")
             fail("bad_wait_type", NR, $0);
     } else if (type == "CALL") {
-        call_symbol = val("callee");
+        call_symbol = val("func");
         source = val("source");
-        if ($0 !~ /(^| )user_stack=/ || $0 !~ /(^| )kernel_stack=/)
-            fail("missing_call_stack_fields", NR, $0);
-        if ($0 !~ /(^| )ts=/ || $0 !~ /(^| )cpu_at=/)
+        if ($0 !~ /(^| )stack=/)
+            fail("missing_call_stack", NR, $0);
+        if ($0 !~ /(^| )ts=/ || $0 !~ /(^| )cpu_dur=/)
             fail("missing_call_time_fields", NR, $0);
-        if (val("caller") == "" || call_symbol == "")
-            fail("missing_call_edge", NR, $0);
+        if (call_symbol == "" || val("depth") == "")
+            fail("missing_call_frame", NR, $0);
         if (source != "USER" && source != "KERNEL")
             fail("bad_call_source", NR, $0);
+        if (val("cpu_dur") + 0 < 0)
+            fail("bad_call_duration", NR, $0);
         if (source == "USER")
             user_call_count++;
         if (source == "KERNEL")
             kernel_call_count++;
         if (source == "USER" && call_symbol == "deep_busy_leaf")
             deep_busy_leaf_seen++;
-        if (source == "KERNEL" && val("kernel_stack") != "")
+        if (source == "KERNEL" && val("stack") != "")
             kernel_stack_seen++;
         call_sample_count++;
     }

@@ -11,7 +11,7 @@ ARCH ?= $(shell uname -m | sed 's/x86_64/x86/' \
                  | sed 's/arm.*/arm/' \
                  | sed 's/loongarch64/loongarch/')
 
-# BPF 和用户态都需要 include/；用户态还需要 .output 中生成的 skeleton。
+# BPF 和用户态都需要 include/；用户态还需要 output/ 中生成的 skeleton。
 INCLUDES := -I$(OUTPUT) -Iinclude
 CFLAGS := -g -O2 -Wall
 
