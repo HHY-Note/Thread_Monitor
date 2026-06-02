@@ -18,6 +18,17 @@ Thread CPU Monitor 用来长期实时监测指定 Linux 线程的运行情况。
 - `bpf/thread_cpu_monitor.bpf.c`：运行在内核中的 eBPF 程序，负责过滤目标线程、维护 onCPU/offCPU 状态、采集栈、向用户态发送事件。
 - `src/thread_cpu_monitor.c`：用户态加载器和事件处理器，负责解析参数、加载符号、配置 BPF map、附加 tracepoint/perf event、消费 ring buffer 并写日志。
 
+构建相关目录：
+
+```text
+lib/               # 可选的项目内本地依赖库和头文件
+output/generated/  # vmlinux.h 和 thread_cpu_monitor.skel.h
+output/obj/        # 用户态对象文件和 BPF 对象文件
+output/bin/        # 最终可执行程序和测试程序
+```
+
+`vmlinux.h` 是从目标机器 `/sys/kernel/btf/vmlinux` 生成的内核类型头文件；`thread_cpu_monitor.skel.h` 是由 BPF 对象生成的 libbpf skeleton，供用户态加载 BPF 程序、访问 map 和 attach 程序使用。
+
 整体数据流如下：
 
 ```text

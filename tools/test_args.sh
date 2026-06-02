@@ -4,7 +4,7 @@ set -euo pipefail
 # 校验不需要 BPF 权限即可完成的参数入口，避免错误目标进入 map 配置。
 
 repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-app="${repo_dir}/output/thread_cpu_monitor"
+app="${repo_dir}/output/bin/thread_cpu_monitor"
 tmp_dir="$(mktemp -d /tmp/thread_cpu_monitor_args.XXXXXX)"
 trap 'rm -rf "${tmp_dir}"' EXIT
 
