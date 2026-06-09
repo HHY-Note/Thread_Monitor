@@ -1,0 +1,73 @@
+OUTPUT := output
+GEN_DIR := $(OUTPUT)/generated
+OBJ_DIR := $(OUTPUT)/obj
+BIN_DIR := $(OUTPUT)/bin
+
+# Toolchain and local dependency locations for the standalone memory module.
+LIB_DIR ?= lib
+CLANG ?= clang
+CC ?= cc
+BPFTOOL ?= bpftool
+
+ARCH ?= $(shell uname -m | sed 's/x86_64/x86/' \
+                 | sed 's/aarch64/arm64/' \
+                 | sed 's/arm.*/arm/' \
+                 | sed 's/loongarch64/loongarch/')
+
+INCLUDES := -I$(GEN_DIR) -Iinclude -I$(LIB_DIR)/include
+CFLAGS := -g -O2 -Wall
+BPF_CFLAGS := -g -O2 -target bpf -D__TARGET_ARCH_$(ARCH) $(INCLUDES)
+
+# Link only against the project-local static libraries.
+LOCAL_STATIC_LIBS := $(LIB_DIR)/libbpf.a $(LIB_DIR)/libelf.a $(LIB_DIR)/libz.a
+ifeq ($(wildcard $(LOCAL_STATIC_LIBS)),$(LOCAL_STATIC_LIBS))
+LDLIBS := $(LOCAL_STATIC_LIBS)
+else
+$(error missing project-local dependencies in $(LIB_DIR))
+endif
+
+MEM_APP := $(BIN_DIR)/memory_monitor
+MEM_TEST_APP := $(BIN_DIR)/test_memory
+MEM_BPF_OBJ := $(OBJ_DIR)/memory_monitor.bpf.o
+MEM_USER_OBJ := $(OBJ_DIR)/memory_monitor.o
+MEM_SKEL := $(GEN_DIR)/memory_monitor.skel.h
+VMLINUX := $(GEN_DIR)/vmlinux.h
+
+.PHONY: memory memory-test clean-memory
+
+# Build the memory monitor binary.
+memory: $(MEM_APP)
+
+# Build the memory pressure test binary.
+memory-test: $(MEM_TEST_APP)
+
+$(GEN_DIR) $(OBJ_DIR) $(BIN_DIR):
+	mkdir -p $@
+
+# Generate CO-RE kernel type definitions.
+$(VMLINUX): | $(GEN_DIR)
+	$(BPFTOOL) btf dump file /sys/kernel/btf/vmlinux format c > $@
+
+# Compile the eBPF program.
+$(MEM_BPF_OBJ): bpf/memory_monitor.bpf.c include/memory_monitor.h $(VMLINUX) | $(OBJ_DIR)
+	$(CLANG) $(BPF_CFLAGS) -c $< -o $@
+
+# Generate the libbpf skeleton consumed by user space.
+$(MEM_SKEL): $(MEM_BPF_OBJ) | $(GEN_DIR)
+	$(BPFTOOL) gen skeleton $< > $@
+
+# Compile the user-space monitor.
+$(MEM_USER_OBJ): src/memory_monitor.c include/memory_monitor.h $(MEM_SKEL) | $(OBJ_DIR)
+	$(CC) $(CFLAGS) $(INCLUDES) -c $< -o $@
+
+# Link the monitor binary.
+$(MEM_APP): $(MEM_USER_OBJ) | $(BIN_DIR)
+	$(CC) $(CFLAGS) $^ $(LDLIBS) -o $@
+
+# Compile the memory pressure workload.
+$(MEM_TEST_APP): test_memory.c | $(BIN_DIR)
+	$(CC) -g -O0 -Wall $< -o $@
+
+# Remove only memory-module generated outputs.
+clean-memory:
+	rm -f $(MEM_APP) $(MEM_TEST_APP) $(MEM_BPF_OBJ) $(MEM_USER_OBJ) $(MEM_SKEL)
