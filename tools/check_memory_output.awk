@@ -20,24 +20,23 @@ function fail(kind, line, detail) {
     # Validate the process memory snapshot line.
     if (type == "MEM_RT_STAT") {
         stat_count++;
-        if (val("rss_kb") == "" || val("vmsize_kb") == "" ||
+        if (val("tid") == "" || val("tgid") == "" ||
+            val("rss_kb") == "" || val("vmsize_kb") == "" ||
             val("vmpte_kb") == "" || val("vmstk_kb") == "" ||
             val("vmswap_kb") == "" || val("mem_pct_x100") == "")
             fail("missing_stat_field", NR, $0);
         if (val("rss_kb") + 0 < 0 || val("mem_pct_x100") + 0 < 0)
             fail("bad_stat_value", NR, $0);
-    # Validate the page-fault realtime line.
-    } else if (type == "MEM_RT_FAULT") {
-        fault_count++;
-        if (val("minor") == "" || val("major") == "" ||
-            val("minor_per_sec_x100") == "" || val("major_per_sec_x100") == "" ||
-            val("proc_minflt") == "" || val("proc_majflt") == "")
-            fail("missing_fault_field", NR, $0);
     # Validate the allocation realtime line.
     } else if (type == "MEM_RT_ALLOC") {
         alloc_count++;
-        if (val("alloc_pages") == "" || val("free_pages") == "" ||
-            val("avg_ns") == "" || val("max_ns") == "")
+        if (val("tid") == "" || val("tgid") == "" ||
+            val("alloc_events") == "" || val("alloc_pages") == "" ||
+            val("alloc_fail") == "" ||
+            val("avg_ns") == "" || val("max_ns") == "" ||
+            val("huge_alloc_events") == "" || val("huge_alloc_pages") == "" ||
+            val("zone_free_pages") == "" || val("zone_low_pages") == "" ||
+            val("zone_high_pages") == "")
             fail("missing_alloc_field", NR, $0);
         if ((val("alloc_events") + val("alloc_fail")) > 0 &&
             val("avg_ns") + 0 > val("max_ns") + 0)
@@ -50,28 +49,20 @@ function fail(kind, line, detail) {
             val("dirty_pages") == "" || val("writeback_pages") == "" ||
             val("dirtied") == "" || val("written") == "")
             fail("missing_reclaim_field", NR, $0);
-    # Detail logs must keep the minimal identity fields.
-    } else if (type ~ /^MEM_.*_DETAIL$/) {
-        detail_count++;
-        if (val("tid") == "" || val("ts") == "")
-            fail("missing_detail_identity", NR, $0);
     }
 }
 
 END {
-    # A valid smoke output must contain all four realtime line types.
+    # A valid smoke output must contain the three supported realtime line types.
     if (stat_count == 0)
         fail("missing_rt_stat", 0, "");
-    if (fault_count == 0)
-        fail("missing_rt_fault", 0, "");
     if (alloc_count == 0)
         fail("missing_rt_alloc", 0, "");
     if (reclaim_count == 0)
         fail("missing_rt_reclaim", 0, "");
 
-    print "MEM_RT_STAT", stat_count + 0, "MEM_RT_FAULT", fault_count + 0, \
-          "MEM_RT_ALLOC", alloc_count + 0, "MEM_RT_RECLAIM", reclaim_count + 0, \
-          "DETAIL", detail_count + 0;
+    print "MEM_RT_STAT", stat_count + 0, \
+          "MEM_RT_ALLOC", alloc_count + 0, "MEM_RT_RECLAIM", reclaim_count + 0;
     print "errors", bad + 0;
     exit bad ? 1 : 0;
 }
