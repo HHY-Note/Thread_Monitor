@@ -27,20 +27,6 @@ function fail(kind, line, detail) {
             fail("missing_stat_field", NR, $0);
         if (val("rss_kb") + 0 < 0 || val("mem_pct_x100") + 0 < 0)
             fail("bad_stat_value", NR, $0);
-    # Validate the allocation realtime line.
-    } else if (type == "MEM_RT_ALLOC") {
-        alloc_count++;
-        if (val("tid") == "" || val("tgid") == "" ||
-            val("alloc_events") == "" || val("alloc_pages") == "" ||
-            val("alloc_fail") == "" ||
-            val("avg_ns") == "" || val("max_ns") == "" ||
-            val("huge_alloc_events") == "" || val("huge_alloc_pages") == "" ||
-            val("zone_free_pages") == "" || val("zone_low_pages") == "" ||
-            val("zone_high_pages") == "")
-            fail("missing_alloc_field", NR, $0);
-        if ((val("alloc_events") + val("alloc_fail")) > 0 &&
-            val("avg_ns") + 0 > val("max_ns") + 0)
-            fail("bad_alloc_avg", NR, $0);
     # Validate the reclaim and writeback realtime line.
     } else if (type == "MEM_RT_RECLAIM") {
         reclaim_count++;
@@ -56,13 +42,11 @@ END {
     # A valid smoke output must contain the three supported realtime line types.
     if (stat_count == 0)
         fail("missing_rt_stat", 0, "");
-    if (alloc_count == 0)
-        fail("missing_rt_alloc", 0, "");
     if (reclaim_count == 0)
         fail("missing_rt_reclaim", 0, "");
 
     print "MEM_RT_STAT", stat_count + 0, \
-          "MEM_RT_ALLOC", alloc_count + 0, "MEM_RT_RECLAIM", reclaim_count + 0;
+          "MEM_RT_RECLAIM", reclaim_count + 0;
     print "errors", bad + 0;
     exit bad ? 1 : 0;
 }

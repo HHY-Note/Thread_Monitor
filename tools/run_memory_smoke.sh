@@ -41,4 +41,14 @@ fi
 awk -f "${repo_dir}/tools/check_memory_output.awk" \
     "${tmp_dir}/monitor.out"
 
+if grep -q 'type=MEM_RT_ALLOC' "${tmp_dir}/monitor.out"; then
+    echo "allocation events should not be printed to console" >&2
+    exit 1
+fi
+
+# Check the allocation event log written by the monitor working directory.
+target_tids="$(IFS=,; echo "${monitor_tids[*]}")"
+awk -v target_tids="${target_tids}" -f "${repo_dir}/tools/check_memory_alloc_log.awk" \
+    "${tmp_dir}/memory_monitor_alloc.log"
+
 echo "tmp_dir=${tmp_dir}"

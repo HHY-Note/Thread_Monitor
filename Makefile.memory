@@ -70,4 +70,4 @@ $(MEM_TEST_APP): test_memory.c | $(BIN_DIR)
 
 # Remove only memory-module generated outputs.
 clean-memory:
-	rm -f $(MEM_APP) $(MEM_TEST_APP) $(MEM_BPF_OBJ) $(MEM_USER_OBJ) $(MEM_SKEL)
+	rm -f $(MEM_APP) $(MEM_TEST_APP) $(MEM_BPF_OBJ) $(MEM_USER_OBJ) $(MEM_SKEL) memory_monitor_alloc.log

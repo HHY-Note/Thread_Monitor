@@ -12,7 +12,9 @@
 #include "memory_monitor.h"
 #include "memory_monitor.skel.h"
 
-// 单个进程的内存快照
+#define ALLOC_LOG_FILE_NAME "memory_monitor_alloc.log"
+
+// 进程的内存快照
 struct proc_mem {
     unsigned long long vmsize_kb;        // 虚拟内存大小
     unsigned long long rss_kb;           // 物理内存
@@ -45,44 +47,39 @@ struct sys_mem {
     unsigned long long zone_high_pages;   // 所有 zone 的 high 水位汇总
 };
 
-// 用户态维护的单个目标线程状态。
+// 目标线程状态
 struct target {
-    int tid;                              // 用户传入的目标线程 ID
-    int tgid;                             // 目标线程所属进程 ID
-    struct proc_mem last_mem;             // 上一轮进程内存快照，用于计算 rss_delta_kb
-    struct memory_counters last_counters; // 上一轮 BPF 累计计数，用于计算周期 delta
+    int tid;
+    int tgid;
+    struct proc_mem last_mem;             // 进程内存快照
     int active;                           // 目标是否仍然存活并参与监测
-    int have_last;                        // 是否已有上一轮快照；第一轮 delta 输出 0
+    int have_last;                        // 是否有快照
 };
 
-static int possible_cpus; // 当前系统 possible CPU 数
+struct alloc_event_context {
+    FILE *log_file;
+    const struct sys_mem *sys_mem;
+};
 
 // 返回单调时钟纳秒时间，用于控制固定采样周期
 static unsigned long long now_ns(void)
 {
-    struct timespec ts; // clock_gettime 输出的秒和纳秒
-
-    clock_gettime(CLOCK_MONOTONIC, &ts); // 使用单调时钟，避免系统时间调整影响周期
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
     return (unsigned long long)ts.tv_sec * NSEC_PER_SEC + (unsigned long long)ts.tv_nsec;
-}
-
-// 计算无符号累计计数的非负增量
-static unsigned long long delta(unsigned long long now, unsigned long long last)
-{
-    return now >= last ? now - last : 0; // 计数异常回退时返回 0，避免输出负数
 }
 
 // 解析命令行中的 ID
 static int parse_id(const char *text, int *id)
 {
-    char *end = NULL; // strtol 写回的未解析尾部位置。
-    long value;       // strtol 的长整型中间结果。
+    char *end = NULL;
+    long value;
 
-    errno = 0;                         // 清除旧 errno，便于判断本次转换结果
+    errno = 0;
     value = strtol(text, &end, 10);    // 按十进制解析输入字符串
     if (errno || !end || *end || value <= 0 || value > INT_MAX) // 拒绝空串、尾部垃圾、非正数和溢出
         return -1;
-    *id = (int)value;                  // 转换成功后写回 int ID
+    *id = (int)value;
     return 0;
 }
 
@@ -91,7 +88,7 @@ static int read_tgid(int tid)
 {
     char path[64], key[64], line[256]; // path 是 proc 文件路径，key/line 用于解析文本行
     unsigned long long value;          // status 字段的数值
-    FILE *f;                           // /proc/<tid>/status 文件句柄
+    FILE *f;
 
     snprintf(path, sizeof(path), "/proc/%d/status", tid); // 线程 status 路径
     f = fopen(path, "r");
@@ -112,10 +109,9 @@ static int read_proc_mem(int pid, struct proc_mem *m)
 {
     char path[64], key[64], unit[32], line[256]; // path/key/unit/line 用于解析 proc 文本
     unsigned long long value;                    // proc 字段的数值，单位通常为 kB
-    FILE *f;                                     // 当前打开的 proc 文件句柄
-
+    FILE *f;
     memset(m, 0, sizeof(*m));
-    snprintf(path, sizeof(path), "/proc/%d/status", pid); // 进程 status 路径
+    snprintf(path, sizeof(path), "/proc/%d/status", pid); // 进程 status
     f = fopen(path, "r");
     if (!f)
         return -1;
@@ -143,11 +139,11 @@ static int read_proc_mem(int pid, struct proc_mem *m)
     }
     fclose(f);
 
-    snprintf(path, sizeof(path), "/proc/%d/smaps_rollup", pid); // 进程 smaps_rollup 路径
-    f = fopen(path, "r");                                       // 打开 smaps_rollup，读取私有/共享汇总
+    snprintf(path, sizeof(path), "/proc/%d/smaps_rollup", pid); // 进程 smaps_rollup
+    f = fopen(path, "r");
     if (!f)
-        return 0;                                               // smaps_rollup 不可读时保留 0，不终止监测
-    while (fgets(line, sizeof(line), f)) {                      // 解析 Private_* 和 Shared_*
+        return 0;
+    while (fgets(line, sizeof(line), f)) {
         if (sscanf(line, "%63[^:]: %llu %31s", key, &value, unit) < 2)
             continue;
         if (strcmp(key, "Private_Clean") == 0)
@@ -169,7 +165,6 @@ static void read_sys_mem(struct sys_mem *m)
     char key[64], unit[32], line[256]; // key/unit/line 用于解析 proc 文本
     unsigned long long value;          // proc 字段数值
     FILE *f;
-
     memset(m, 0, sizeof(*m));
 
     f = fopen("/proc/meminfo", "r");  // 读取系统总内存
@@ -177,7 +172,7 @@ static void read_sys_mem(struct sys_mem *m)
         while (fgets(line, sizeof(line), f)) {
             if (sscanf(line, "%63[^:]: %llu %31s", key, &value, unit) >= 2 &&
                 strcmp(key, "MemTotal") == 0) {
-                m->mem_total_kb = value; // MemTotal 用于计算进程 RSS 占比
+                m->mem_total_kb = value;
                 break;
             }
         }
@@ -221,72 +216,17 @@ static void read_sys_mem(struct sys_mem *m)
     }
 }
 
-// 将单个 CPU 的 BPF 计数累加到用户态总计数中。
-static void add_counters(struct memory_counters *dst, const struct memory_counters *src)
-{
-    dst->alloc_events += src->alloc_events;           // 累加成功分配次数
-    dst->alloc_pages += src->alloc_pages;             // 累加成功分配页数
-    dst->alloc_fail_events += src->alloc_fail_events; // 累加失败次数
-    dst->alloc_total_ns += src->alloc_total_ns;       // 累加总耗时
-    if (src->alloc_max_ns > dst->alloc_max_ns)        // 保留所有 CPU 中最大的单次耗时
-        dst->alloc_max_ns = src->alloc_max_ns;
-    dst->huge_alloc_events += src->huge_alloc_events; // 累加大块页分配次数
-    dst->huge_alloc_pages += src->huge_alloc_pages;   // 累加大块页分配页数
-}
-
-// 从 per-CPU BPF map 读取一个 TID 的分配计数，并合并为单份总计数
-static int read_counters(int fd, int tid, struct memory_counters *out)
-{
-    struct memory_counters *percpu; // libbpf 要求 per-CPU map lookup 提供 possible_cpus 个 value 空间
-    int i;                          // CPU value 遍历下标
-
-    memset(out, 0, sizeof(*out));
-    percpu = calloc((size_t)possible_cpus, sizeof(*percpu)); // 分配 per-CPU value 缓冲区
-    if (!percpu)
-        return -1;
-    if (bpf_map_lookup_elem(fd, &tid, percpu) != 0) { // 读取 counters[tid] 的所有 CPU value
-        free(percpu);
-        return -1;
-    }
-    for (i = 0; i < possible_cpus; i++)
-        add_counters(out, &percpu[i]);
-    free(percpu);
-    return 0;
-}
-
-// 初始化一个目标 TID 的 BPF 侧状态
+// 初始化一个目标 TID 的 BPF 侧过滤状态
 static int init_target(struct memory_monitor_bpf *skel, int tid)
 {
-    struct memory_counters *zero = calloc((size_t)possible_cpus, sizeof(*zero)); // per-CPU 零值计数
-    unsigned char one = 1;                                                       // target_tids 的存在标记
-    int ret;                                                                     // map 更新返回值
-
-    if (!zero)
-        return -1;
-    ret = bpf_map_update_elem(bpf_map__fd(skel->maps.target_tids), &tid, &one, BPF_ANY); // 写入目标 TID
-    if (ret == 0)
-        ret = bpf_map_update_elem(bpf_map__fd(skel->maps.counters), &tid, zero, BPF_ANY); // 初始化计数 map
-    free(zero);
-    return ret;
+    unsigned char one = 1;
+    unsigned int key = (unsigned int)tid;
+    return bpf_map_update_elem(bpf_map__fd(skel->maps.target_tids), &key, &one, BPF_ANY);
 }
 
-// 输出一个目标 TID 的进程内存统计和线程分配统计
-static void print_thread_sample(struct target *t, const struct proc_mem *pm, const struct sys_mem *sm,
-                                const struct memory_counters *c)
+// 输出一个目标 TID 的进程内存统计
+static void print_thread_sample(struct target *t, const struct proc_mem *pm, const struct sys_mem *sm)
 {
-    struct memory_counters d ={};   // 当前周期的分配计数增量
-    unsigned long long alloc_count; // 当前周期成功和失败分配次数之和，用于计算平均耗时
-
-    if (t->have_last) {  // 第二轮开始才有上一轮累计值可用于 delta。
-        d.alloc_events = delta(c->alloc_events, t->last_counters.alloc_events);
-        d.alloc_pages = delta(c->alloc_pages, t->last_counters.alloc_pages);
-        d.alloc_fail_events = delta(c->alloc_fail_events, t->last_counters.alloc_fail_events);
-        d.alloc_total_ns = delta(c->alloc_total_ns, t->last_counters.alloc_total_ns);
-        d.huge_alloc_events = delta(c->huge_alloc_events, t->last_counters.huge_alloc_events);
-        d.huge_alloc_pages = delta(c->huge_alloc_pages, t->last_counters.huge_alloc_pages);
-    }
-    alloc_count = d.alloc_events + d.alloc_fail_events; // 平均耗时分母包含成功和失败分配
-
     printf("type=MEM_RT_STAT tid=%d tgid=%d vmsize_kb=%llu rss_kb=%llu rss_delta_kb=%lld "
            "mem_pct_x100=%llu rss_anon_kb=%llu rss_file_kb=%llu rss_shmem_kb=%llu "
            "vmdata_kb=%llu vmstk_kb=%llu vmpte_kb=%llu vmswap_kb=%llu "
@@ -297,29 +237,22 @@ static void print_thread_sample(struct target *t, const struct proc_mem *pm, con
            pm->rss_anon_kb, pm->rss_file_kb, pm->rss_shmem_kb, pm->vmdata_kb,
            pm->vmstk_kb, pm->vmpte_kb, pm->vmswap_kb, pm->private_clean_kb,
            pm->private_dirty_kb, pm->shared_clean_kb, pm->shared_dirty_kb);
-
-    printf("type=MEM_RT_ALLOC tid=%d tgid=%d alloc_events=%llu alloc_pages=%llu "
-           "alloc_fail=%llu avg_ns=%llu max_ns=%llu huge_alloc_events=%llu "
-           "huge_alloc_pages=%llu zone_free_pages=%llu zone_low_pages=%llu zone_high_pages=%llu\n",
-           t->tid, t->tgid, d.alloc_events, d.alloc_pages, d.alloc_fail_events,
-           alloc_count ? d.alloc_total_ns / alloc_count : 0, c->alloc_max_ns,
-           d.huge_alloc_events, d.huge_alloc_pages, sm->zone_free_pages,
-           sm->zone_low_pages, sm->zone_high_pages);
 }
 
 // 输出系统级页面回收、脏页和写回进度
 static void print_reclaim(const struct sys_mem *sm, const struct sys_mem *last)
 {
+    unsigned long long pgscan_kswapd = sm->pgscan_kswapd >= last->pgscan_kswapd ? sm->pgscan_kswapd - last->pgscan_kswapd : 0;
+    unsigned long long pgscan_direct = sm->pgscan_direct >= last->pgscan_direct ? sm->pgscan_direct - last->pgscan_direct : 0;
+    unsigned long long pgsteal_kswapd = sm->pgsteal_kswapd >= last->pgsteal_kswapd ? sm->pgsteal_kswapd - last->pgsteal_kswapd : 0;
+    unsigned long long pgsteal_direct = sm->pgsteal_direct >= last->pgsteal_direct ? sm->pgsteal_direct - last->pgsteal_direct : 0;
+    unsigned long long dirtied = sm->nr_dirtied >= last->nr_dirtied ? sm->nr_dirtied - last->nr_dirtied : 0;
+    unsigned long long written = sm->nr_written >= last->nr_written ? sm->nr_written - last->nr_written : 0;
     printf("type=MEM_RT_RECLAIM pgscan_kswapd=%llu pgscan_direct=%llu "
            "pgsteal_kswapd=%llu pgsteal_direct=%llu dirty_pages=%llu "
            "writeback_pages=%llu dirtied=%llu written=%llu\n",
-           delta(sm->pgscan_kswapd, last->pgscan_kswapd),
-           delta(sm->pgscan_direct, last->pgscan_direct),
-           delta(sm->pgsteal_kswapd, last->pgsteal_kswapd),
-           delta(sm->pgsteal_direct, last->pgsteal_direct),
-           sm->nr_dirty, sm->nr_writeback,
-           delta(sm->nr_dirtied, last->nr_dirtied),
-           delta(sm->nr_written, last->nr_written));
+           pgscan_kswapd, pgscan_direct, pgsteal_kswapd, pgsteal_direct,
+           sm->nr_dirty, sm->nr_writeback, dirtied, written);
 }
 
 // 附加一个 BPF 程序，并把 link 指针交给 skeleton 管理
@@ -329,17 +262,50 @@ static int attach(struct bpf_program *prog, struct bpf_link **link)
     return libbpf_get_error(*link) ? -1 : 0; // libbpf 用错误指针表示 attach 失败
 }
 
-// 用户态入口：解析 TID、加载 BPF、初始化 map，并周期输出三类内存监测数据
+// 分配完成事件回调：每个 BPF 事件立即写入分配日志，不输出到终端
+static int handle_alloc_event(void *ctx, void *data, size_t data_sz)
+{
+    struct alloc_event_context *event_ctx = ctx;
+    const struct memory_alloc_event *event = data;
+    const struct sys_mem *sm;
+    unsigned int success;
+    unsigned int huge;
+
+    if (data_sz < sizeof(*event) || !event_ctx || !event_ctx->log_file)
+        return 0;
+
+    sm = event_ctx->sys_mem;
+    success = !!(event->flags & MEMORY_ALLOC_F_SUCCESS);
+    huge = !!(event->flags & MEMORY_ALLOC_F_HUGE);
+
+    fprintf(event_ctx->log_file,
+            "type=MEM_ALLOC_EVENT tid=%u tgid=%u ts_ns=%llu cpu=%u "
+            "gfp_flags=0x%x preferred_nid=%d order=%u pages=%llu success=%u "
+            "alloc_fail=%u duration_ns=%llu huge=%u huge_pages=%llu "
+            "zone_free_pages=%llu zone_low_pages=%llu zone_high_pages=%llu\n",
+            event->tid, event->tgid, event->timestamp_ns, event->cpu,
+            event->gfp_flags, event->preferred_nid, event->order, event->pages,
+            success, success ? 0 : 1, event->duration_ns, huge,
+            success && huge ? event->pages : 0,
+            sm ? sm->zone_free_pages : 0, sm ? sm->zone_low_pages : 0,
+            sm ? sm->zone_high_pages : 0);
+    fflush(event_ctx->log_file);
+    return 0;
+}
+
+
 int main(int argc, char **argv)
 {
-    struct memory_monitor_bpf *skel;             // BPF skeleton 句柄，包含 map/prog/link 引用
+    struct memory_monitor_bpf *skel;
+    struct ring_buffer *rb;
+    struct alloc_event_context alloc_ctx = {};   // 分配事件日志上下文
     struct target targets[MAX_TARGET_TIDS] = {}; // 目标线程状态数组
-    struct sys_mem sm = {}, last_sm = {};        // 当前和上一轮系统内存快照
-    unsigned long long next_sample;              // 下一次采样的单调时间，单位纳秒
-    int target_count;                            // 命令行传入的目标线程数量
-    int i;                                       // 通用循环下标
+    struct sys_mem sm = {}, last_sm = {};
+    unsigned long long next_sample;              // 下一次采样的时间
+    int target_count;
+    int i;
 
-    if (argc < 2 || argc - 1 > MAX_TARGET_TIDS) { // 至少一个 TID，且不能超过上限
+    if (argc < 2 || argc - 1 > MAX_TARGET_TIDS) {
         fprintf(stderr, "Usage: %s TID [TID ...]\n", argv[0]);
         return 1;
     }
@@ -357,9 +323,12 @@ int main(int argc, char **argv)
         targets[i].active = 1;
     }
 
-    possible_cpus = libbpf_num_possible_cpus(); // 获取 per-CPU map lookup 需要的 CPU value 数
-    if (possible_cpus <= 0)
+    alloc_ctx.log_file = fopen(ALLOC_LOG_FILE_NAME, "w");
+    if (!alloc_ctx.log_file) {
+        fprintf(stderr, "failed to open allocation log: %s\n", strerror(errno));
         return 1;
+    }
+    alloc_ctx.sys_mem = &sm;
 
     skel = memory_monitor_bpf__open_and_load(); // 打开并加载 BPF 对象
     if (!skel) {
@@ -372,6 +341,11 @@ int main(int argc, char **argv)
             return 1;
         }
     }
+    rb = ring_buffer__new(bpf_map__fd(skel->maps.alloc_events), handle_alloc_event, &alloc_ctx, NULL);
+    if (!rb) {
+        fprintf(stderr, "failed to create allocation ring buffer\n");
+        return 1;
+    }
     if (attach(skel->progs.alloc_pages_enter, &skel->links.alloc_pages_enter) != 0 ||
         attach(skel->progs.alloc_pages_exit, &skel->links.alloc_pages_exit) != 0) {
         fprintf(stderr, "failed to attach BPF\n");
@@ -379,45 +353,55 @@ int main(int argc, char **argv)
     }
 
     read_sys_mem(&last_sm); // 读取初始系统快照
+    sm = last_sm;
     next_sample = now_ns(); // 进行第一次采样
 
     for (;;) {
         unsigned long long now = now_ns(); // 当前单调时间
 
         if (now < next_sample) { // 未到采样时间时短暂休眠，降低用户态 CPU 占用
-            usleep(100000);
+            unsigned long long wait_ns = next_sample - now;
+            int timeout_ms = (int)(wait_ns / 1000000ULL);
+            int poll_ret;
+            if (timeout_ms < 1)
+                timeout_ms = 1;
+            else if (timeout_ms > 100)
+                timeout_ms = 100;
+            poll_ret = ring_buffer__poll(rb, timeout_ms);
+            if (poll_ret < 0 && poll_ret != -EINTR) {
+                fprintf(stderr, "allocation ring buffer poll failed: %d\n", poll_ret);
+                return -poll_ret;
+            }
             continue;
         }
 
-        read_sys_mem(&sm); // 每轮先读取一次系统内存快照，供所有目标共享
+        read_sys_mem(&sm);
         for (i = 0; i < target_count; i++) {   // 逐个目标 TID 输出线程相关数据
-            struct memory_counters c;          // 当前 TID 合并后的 BPF 累计计数
-            struct proc_mem pm;                // 当前 TID 所属进程的内存快照
-            int tgid;                          // 当前 TID 所属进程 ID
+            struct proc_mem pm;
+            int tgid;
 
             if (!targets[i].active)
                 continue;
-            tgid = read_tgid(targets[i].tid);  // 每轮重读 TGID，用于发现线程退出
+            tgid = read_tgid(targets[i].tid);
             if (tgid <= 0 || read_proc_mem(tgid, &pm) != 0) {
                 printf("type=MEM_RT_STAT tid=%d status=EXITED\n", targets[i].tid);
                 targets[i].active = 0;
                 continue;
             }
-            targets[i].tgid = tgid;            // 保存最新 TGID
-            if (read_counters(bpf_map__fd(skel->maps.counters), targets[i].tid, &c) != 0)
-                memset(&c, 0, sizeof(c));      // 读取失败时输出 0，避免中断所有目标
+            targets[i].tgid = tgid;
 
-            print_thread_sample(&targets[i], &pm, &sm, &c); // 输出 MEM_RT_STAT 和 MEM_RT_ALLOC
+            print_thread_sample(&targets[i], &pm, &sm);     // 输出 MEM_RT_STAT
             targets[i].last_mem = pm;                       // 保存本轮进程内存快照
-            targets[i].last_counters = c;                   // 保存本轮 BPF 累计计数
-            targets[i].have_last = 1;                       // 后续轮次可以计算 delta
+            targets[i].have_last = 1;                       // 后续轮次可以计算差值
         }
         print_reclaim(&sm, &last_sm);                       // 输出系统级 MEM_RT_RECLAIM
         last_sm = sm;                                       // 保存本轮系统快照
-        next_sample = now + DEFAULT_MEM_INTERVAL_MS * 1000000ULL; // 计算下一次采样时间
+        next_sample = now + DEFAULT_MEM_INTERVAL_MS * 1000000ULL; // 下一次采样时间
         fflush(stdout);                                     // 及时刷新控制台输出
     }
 
-    memory_monitor_bpf__destroy(skel); // 正常情况下主循环不会返回；保留清理代码
+    ring_buffer__free(rb);
+    fclose(alloc_ctx.log_file);
+    memory_monitor_bpf__destroy(skel);
     return 0;
 }
