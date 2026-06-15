@@ -1,4 +1,11 @@
-# Thread CPU Monitor
+# Thread Monitor
+
+本项目包含两个 eBPF 监测模块：
+
+1. `thread_cpu_monitor`：监测指定 Linux 线程的 CPU 运行、调用栈和等待情况。
+2. `memory_monitor`：监测指定 Linux 线程所属进程的内存使用情况、目标线程上下文中的页分配事件，以及系统级页面回收和写回状态。
+
+## Thread CPU Monitor
 
 Thread CPU Monitor 监测指定 Linux 线程，并实时输出三类日志：
 
@@ -36,7 +43,7 @@ make USE_SYSTEM_DEPS=1
 
 运行需要 root 或等价能力。
 
-## 构建
+## CPU 模块构建
 
 ```bash
 make
@@ -60,14 +67,14 @@ make clean-generated
 make
 ```
 
-## 运行
+## CPU 模块运行
 
 ```bash
 ./output/bin/test
 sudo ./output/bin/thread_cpu_monitor <TID> [TID ...]
 ```
 
-## 输出
+## CPU 模块输出
 
 程序在当前目录生成三个实时日志：
 
@@ -78,3 +85,102 @@ thread_cpu_monitor_wait.log
 ```
 
 `WAIT` 的栈是在线程切出 CPU 时采集的阻塞点栈。`CALL` 会分别跟踪用户栈和内核栈，输出从上一份栈中消失的函数及其 CPU 持续时间。
+
+## Memory Monitor
+
+Memory Monitor 面向一个或多个目标 TID：
+
+```bash
+sudo ./output/bin/memory_monitor <TID> [TID ...]
+```
+
+它包含三类内存监测能力：
+
+1. `MEM_RT_STAT`：每秒输出目标线程所属进程的内存使用情况。
+2. `MEM_ALLOC_EVENT`：目标线程每完成一次 `__alloc_pages` 页分配，就立即写入一条分配事件日志。
+3. `MEM_RT_RECLAIM`：每秒输出系统级页面回收、脏页和写回状态。
+
+### 内存模块构建
+
+内存模块使用独立 Makefile：
+
+```bash
+make -f Makefile.memory memory memory-test
+```
+
+构建产物：
+
+```text
+output/bin/memory_monitor  # 内存监测程序
+output/bin/test_memory     # 双线程内存负载
+```
+
+### 内存模块运行
+
+先启动测试负载：
+
+```bash
+./output/bin/test_memory
+```
+
+测试程序会打印可监测的线程 ID：
+
+```text
+TID: 4704
+TID: 4705
+```
+
+再启动内存监测：
+
+```bash
+sudo ./output/bin/memory_monitor 4704 4705
+```
+
+程序需要 root 或等价 BPF 能力，否则加载 BPF 时可能出现 `EPERM` 或 `RLIMIT_MEMLOCK` 相关错误。
+
+### 内存模块输出
+
+`MEM_RT_STAT` 输出到终端，表示目标 TID 所属进程的内存快照：
+
+```text
+type=MEM_RT_STAT tid=<tid> tgid=<tgid> \
+vmsize_kb=<n> rss_kb=<n> rss_delta_kb=<n> mem_pct_x100=<n> \
+rss_anon_kb=<n> rss_file_kb=<n> rss_shmem_kb=<n> \
+vmdata_kb=<n> vmstk_kb=<n> vmpte_kb=<n> vmswap_kb=<n> \
+private_clean_kb=<n> private_dirty_kb=<n> shared_clean_kb=<n> shared_dirty_kb=<n>
+```
+
+`MEM_ALLOC_EVENT` 写入当前目录的 `memory_monitor_alloc.log`，表示目标线程上下文中的单次页分配完成事件：
+
+```text
+type=MEM_ALLOC_EVENT tid=<tid> tgid=<tgid> ts_ns=<n> cpu=<n> \
+gfp_flags=0x<n> preferred_nid=<n> order=<n> pages=<n> \
+success=<0|1> alloc_fail=<0|1> duration_ns=<n> \
+huge=<0|1> huge_pages=<n> \
+zone_free_pages=<n> zone_low_pages=<n> zone_high_pages=<n>
+```
+
+BPF 使用 `target_tids` map 过滤目标线程，只有命令行传入的 TID 进入并完成 `__alloc_pages` 时才会写入该日志。
+
+`MEM_RT_RECLAIM` 输出到终端，表示系统级页面回收、脏页和写回进度：
+
+```text
+type=MEM_RT_RECLAIM \
+pgscan_kswapd=<delta> pgscan_direct=<delta> \
+pgsteal_kswapd=<delta> pgsteal_direct=<delta> \
+dirty_pages=<n> writeback_pages=<n> dirtied=<delta> written=<delta>
+```
+
+该部分来自 `/proc/vmstat`，是系统级指标，不归因到单个线程。
+
+### 内存模块验证
+
+```bash
+tools/run_memory_smoke.sh
+```
+
+该脚本会构建内存模块，启动 `test_memory`，运行 `memory_monitor`，并检查：
+
+- 终端输出包含 `MEM_RT_STAT` 和 `MEM_RT_RECLAIM`。
+- 终端不再输出旧的 `MEM_RT_ALLOC`。
+- `memory_monitor_alloc.log` 中存在目标 TID 触发的 `MEM_ALLOC_EVENT`。
