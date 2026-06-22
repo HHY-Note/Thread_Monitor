@@ -94,11 +94,12 @@ Memory Monitor 面向一个或多个目标 TID：
 sudo ./output/bin/memory_monitor <TID> [TID ...]
 ```
 
-它包含三类内存监测能力：
+它包含四类内存监测能力：
 
 1. `MEM_RT_STAT`：每秒输出目标线程所属进程的内存使用情况。
 2. `MEM_ALLOC_EVENT`：目标线程每完成一次 `__alloc_pages` 页分配，就立即写入一条分配事件日志。
-3. `MEM_RT_RECLAIM`：每秒输出系统级页面回收、脏页和写回状态。
+3. `MEM_RT_FAULT`：每秒输出目标线程上下文中的缺页次数、频率、类型和处理总耗时。
+4. `MEM_RT_RECLAIM`：每秒输出系统级页面回收、脏页和写回状态。
 
 ### 内存模块构建
 
@@ -162,6 +163,17 @@ zone_free_pages=<n> zone_low_pages=<n> zone_high_pages=<n>
 
 BPF 使用 `target_tids` map 过滤目标线程，只有命令行传入的 TID 进入并完成 `__alloc_pages` 时才会写入该日志。
 
+`MEM_RT_FAULT` 输出到终端，表示目标线程在本采样周期内进入 `handle_mm_fault` 的缺页处理统计：
+
+```text
+type=MEM_RT_FAULT tid=<tid> tgid=<tgid> faults=<n> fault_rate_x100=<n> \
+minor=<n> major=<n> read=<n> write=<n> instruction=<n> \
+anon=<n> file=<n> cow=<n> oom=<n> sigbus=<n> sigsegv=<n> \
+duration_total_ns=<n>
+```
+
+缺页统计完全来自 eBPF，复用 `target_tids` 过滤目标线程。`fault_rate_x100` 表示每秒缺页次数乘以 100，例如 `1234` 表示 `12.34 faults/s`。`duration_total_ns` 是本采样周期内所有被统计缺页在 `handle_mm_fault` 中的处理总耗时。
+
 `MEM_RT_RECLAIM` 输出到终端，表示系统级页面回收、脏页和写回进度：
 
 ```text
@@ -181,6 +193,6 @@ tools/run_memory_smoke.sh
 
 该脚本会构建内存模块，启动 `test_memory`，运行 `memory_monitor`，并检查：
 
-- 终端输出包含 `MEM_RT_STAT` 和 `MEM_RT_RECLAIM`。
+- 终端输出包含 `MEM_RT_STAT`、`MEM_RT_FAULT` 和 `MEM_RT_RECLAIM`。
 - 终端不再输出旧的 `MEM_RT_ALLOC`。
 - `memory_monitor_alloc.log` 中存在目标 TID 触发的 `MEM_ALLOC_EVENT`。

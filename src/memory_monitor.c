@@ -52,8 +52,11 @@ struct target {
     int tid;
     int tgid;
     struct proc_mem last_mem;             // 进程内存快照
+    struct memory_fault_stats last_fault; // BPF 缺页统计快照
+    unsigned long long last_fault_ts_ns;  // 上次读取 BPF 缺页统计的时间
     int active;                           // 目标是否仍然存活并参与监测
     int have_last;                        // 是否有快照
+    int have_last_fault;                  // 是否有缺页统计快照
 };
 
 struct alloc_event_context {
@@ -224,6 +227,30 @@ static int init_target(struct memory_monitor_bpf *skel, int tid)
     return bpf_map_update_elem(bpf_map__fd(skel->maps.target_tids), &key, &one, BPF_ANY);
 }
 
+static unsigned long long delta_u64(unsigned long long now, unsigned long long last)
+{
+    return now >= last ? now - last : 0;
+}
+
+// BPF map 保存累计值；终端实时输出需要本采样周期的增量。
+static void subtract_fault_stats(struct memory_fault_stats *dst, const struct memory_fault_stats *now,
+                                 const struct memory_fault_stats *last)
+{
+    dst->total = delta_u64(now->total, last->total);
+    dst->minor = delta_u64(now->minor, last->minor);
+    dst->major = delta_u64(now->major, last->major);
+    dst->read = delta_u64(now->read, last->read);
+    dst->write = delta_u64(now->write, last->write);
+    dst->instruction = delta_u64(now->instruction, last->instruction);
+    dst->anon = delta_u64(now->anon, last->anon);
+    dst->file = delta_u64(now->file, last->file);
+    dst->cow = delta_u64(now->cow, last->cow);
+    dst->oom = delta_u64(now->oom, last->oom);
+    dst->sigbus = delta_u64(now->sigbus, last->sigbus);
+    dst->sigsegv = delta_u64(now->sigsegv, last->sigsegv);
+    dst->duration_total_ns = delta_u64(now->duration_total_ns, last->duration_total_ns);
+}
+
 // 输出一个目标 TID 的进程内存统计
 static void print_thread_sample(struct target *t, const struct proc_mem *pm, const struct sys_mem *sm)
 {
@@ -237,6 +264,38 @@ static void print_thread_sample(struct target *t, const struct proc_mem *pm, con
            pm->rss_anon_kb, pm->rss_file_kb, pm->rss_shmem_kb, pm->vmdata_kb,
            pm->vmstk_kb, pm->vmpte_kb, pm->vmswap_kb, pm->private_clean_kb,
            pm->private_dirty_kb, pm->shared_clean_kb, pm->shared_dirty_kb);
+}
+
+// 输出一个目标 TID 的缺页统计增量
+static void print_fault_sample(struct target *t, const struct memory_fault_stats *cur,
+                               unsigned long long ts_ns)
+{
+    struct memory_fault_stats delta = {};
+    unsigned long long interval_ns = t->have_last_fault ? delta_u64(ts_ns, t->last_fault_ts_ns) : DEFAULT_MEM_INTERVAL_MS * 1000000ULL;
+    unsigned long long fault_rate_x100;
+
+    if (t->have_last_fault)
+        subtract_fault_stats(&delta, cur, &t->last_fault);
+    else
+        delta = *cur;
+
+    if (!interval_ns)
+        interval_ns = DEFAULT_MEM_INTERVAL_MS * 1000000ULL;
+    // fault_rate_x100 表示每秒缺页次数 * 100，保留两位小数但避免浮点。
+    fault_rate_x100 = delta.total * 100ULL * NSEC_PER_SEC / interval_ns;
+
+    printf("type=MEM_RT_FAULT tid=%d tgid=%d faults=%llu fault_rate_x100=%llu "
+           "minor=%llu major=%llu read=%llu write=%llu instruction=%llu "
+           "anon=%llu file=%llu cow=%llu oom=%llu sigbus=%llu "
+           "sigsegv=%llu duration_total_ns=%llu\n",
+           t->tid, t->tgid, delta.total, fault_rate_x100, delta.minor, delta.major,
+           delta.read, delta.write, delta.instruction, delta.anon, delta.file,
+           delta.cow, delta.oom, delta.sigbus, delta.sigsegv,
+           delta.duration_total_ns);
+
+    t->last_fault = *cur;
+    t->last_fault_ts_ns = ts_ns;
+    t->have_last_fault = 1;
 }
 
 // 输出系统级页面回收、脏页和写回进度
@@ -347,7 +406,9 @@ int main(int argc, char **argv)
         return 1;
     }
     if (attach(skel->progs.alloc_pages_enter, &skel->links.alloc_pages_enter) != 0 ||
-        attach(skel->progs.alloc_pages_exit, &skel->links.alloc_pages_exit) != 0) {
+        attach(skel->progs.alloc_pages_exit, &skel->links.alloc_pages_exit) != 0 ||
+        attach(skel->progs.mm_fault_enter, &skel->links.mm_fault_enter) != 0 ||
+        attach(skel->progs.mm_fault_exit, &skel->links.mm_fault_exit) != 0) {
         fprintf(stderr, "failed to attach BPF\n");
         return 1;
     }
@@ -391,6 +452,15 @@ int main(int argc, char **argv)
             targets[i].tgid = tgid;
 
             print_thread_sample(&targets[i], &pm, &sm);     // 输出 MEM_RT_STAT
+            {
+                struct memory_fault_stats fault = {};
+                unsigned int key = (unsigned int)targets[i].tid;
+
+                // 缺页统计完全来自 BPF；map 中没有记录表示本周期还未观察到缺页。
+                if (bpf_map_lookup_elem(bpf_map__fd(skel->maps.fault_stats), &key, &fault) != 0)
+                    memset(&fault, 0, sizeof(fault));
+                print_fault_sample(&targets[i], &fault, now); // 输出 MEM_RT_FAULT
+            }
             targets[i].last_mem = pm;                       // 保存本轮进程内存快照
             targets[i].have_last = 1;                       // 后续轮次可以计算差值
         }

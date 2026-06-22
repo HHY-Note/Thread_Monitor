@@ -35,6 +35,20 @@ function fail(kind, line, detail) {
             val("dirty_pages") == "" || val("writeback_pages") == "" ||
             val("dirtied") == "" || val("written") == "")
             fail("missing_reclaim_field", NR, $0);
+    # Validate the eBPF page fault realtime line.
+    } else if (type == "MEM_RT_FAULT") {
+        fault_count++;
+        if (val("tid") == "" || val("tgid") == "" || val("faults") == "" ||
+            val("fault_rate_x100") == "" || val("minor") == "" ||
+            val("major") == "" || val("read") == "" || val("write") == "" ||
+            val("instruction") == "" || val("anon") == "" || val("file") == "" ||
+            val("cow") == "" || val("oom") == "" || val("sigbus") == "" ||
+            val("sigsegv") == "" ||
+            val("duration_total_ns") == "")
+            fail("missing_fault_field", NR, $0);
+        if (val("faults") + 0 < 0 || val("fault_rate_x100") + 0 < 0 ||
+            val("duration_total_ns") + 0 < 0)
+            fail("bad_fault_value", NR, $0);
     }
 }
 
@@ -44,9 +58,12 @@ END {
         fail("missing_rt_stat", 0, "");
     if (reclaim_count == 0)
         fail("missing_rt_reclaim", 0, "");
+    if (fault_count == 0)
+        fail("missing_rt_fault", 0, "");
 
     print "MEM_RT_STAT", stat_count + 0, \
-          "MEM_RT_RECLAIM", reclaim_count + 0;
+          "MEM_RT_RECLAIM", reclaim_count + 0, \
+          "MEM_RT_FAULT", fault_count + 0;
     print "errors", bad + 0;
     exit bad ? 1 : 0;
 }
